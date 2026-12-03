@@ -325,14 +325,14 @@ private extension ConcurrencyEffectTests {
 
     struct MessageStateConcurrencyEffect: StateConcurrencyEffectInitializable, EnvironmentEffect {
         var environment: LoadMessageEnvironment!
-        let state: @Sendable () -> AppState
+        let state: @Sendable () async -> AppState
 
-        init(state: @escaping @Sendable () -> AppState) {
+        init(state: @escaping @Sendable () async -> AppState) {
             self.state = state
         }
 
         func task(flowId: AnyHashable) async throws -> any Action {
-            guard let token = state().userForm.currentUser?.token else {
+            guard let token = await state().userForm.currentUser?.token else {
                 throw CancellationError()
             }
             let message = try await environment.loadMessage(token: token)
@@ -368,11 +368,11 @@ private extension ConcurrencyEffectTests {
         }
         
         struct IncrementCounterStateConcurrencyEffect: StateConcurrencyEffectInitializable {
-            let state: @Sendable () -> AppState
+            let state: @Sendable () async -> AppState
 
             func task(flowId: AnyHashable) async throws -> any Action {
                 try await Task.sleep(for: .milliseconds(500))
-                let value = state().counterForm.counter?.value ?? .zero
+                let value = await state().counterForm.counter?.value ?? .zero
                 let counter = Counter(value: value + 1)
                 
                 return Actions.DidLoadItem(item: counter, id: flowId)

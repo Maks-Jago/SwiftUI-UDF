@@ -50,10 +50,10 @@ public protocol ConcurrencyEffect: Sendable {
     func task(flowId: AnyHashable) async throws -> any Action
 }
 
-/// A `ConcurrencyEffect` that can read fresh application state through a synchronous closure.
+/// A `ConcurrencyEffect` that can read fresh application state through an asynchronous closure.
 ///
-/// Implement the inherited `task(flowId:)` method and call `state()` wherever the task needs a fresh snapshot, including after an
-/// asynchronous step. Each call synchronously reads the latest committed state without waiting for queued actions to finish.
+/// Implement the inherited `task(flowId:)` method and call `await state()` wherever the task needs a fresh snapshot, including after an
+/// asynchronous step. Each call awaits the store's actor-isolated state.
 /// Supply the reader when initializing the effect. Adopt `StateConcurrencyEffectInitializable` to use `init(store:)`.
 /// State concurrency effects use the standard concurrency `execute` overloads. To receive compatible middleware dependencies,
 /// also conform to `EnvironmentEffect`.
@@ -66,14 +66,14 @@ public protocol ConcurrencyEffect: Sendable {
 /// private extension ProfileMiddleware {
 ///     struct LoadProfileEffect: StateConcurrencyEffectInitializable, EnvironmentEffect {
 ///         var environment: ProfileMiddleware.Environment!
-///         let state: @Sendable () -> AppState
+///         let state: @Sendable () async -> AppState
 ///
-///         init(state: @escaping @Sendable () -> AppState) {
+///         init(state: @escaping @Sendable () async -> AppState) {
 ///             self.state = state
 ///         }
 ///
 ///         func task(flowId: AnyHashable) async throws -> any Action {
-///             guard let token = state().userForm.currentUser?.token else {
+///             guard let token = await state().userForm.currentUser?.token else {
 ///                 throw CancellationError()
 ///             }
 ///
@@ -88,10 +88,10 @@ public protocol StateConcurrencyEffect: ConcurrencyEffect {
     associatedtype State: AppReducer
 
     /// Reads a fresh state snapshot. Call again after an asynchronous step when updated state is needed.
-    var state: @Sendable () -> State { get }
+    var state: @Sendable () async -> State { get }
 }
 
-/// A state concurrency effect that can be initialized using only a synchronous state reader.
+/// A state concurrency effect that can be initialized using only an asynchronous state reader.
 ///
 /// Implement `init(state:)` to receive the default `init(store:)` initializer, as with `StateEffectInitializable`.
 /// To receive middleware dependencies, also conform to `EnvironmentEffect`.
@@ -103,19 +103,19 @@ public protocol StateConcurrencyEffectInitializable: StateConcurrencyEffect {
     /// Store the reader and call it wherever the task needs current state.
     ///
     /// - Parameter state: The reader used to retrieve fresh state snapshots.
-    init(state: @escaping @Sendable () -> State)
+    init(state: @escaping @Sendable () async -> State)
 }
 
 public extension StateConcurrencyEffectInitializable {
-    /// Creates an effect with a synchronous reader backed by the supplied store's `currentState` property.
+    /// Creates an effect with an asynchronous reader backed by the supplied store's actor-isolated `state` property.
     ///
     /// Initialization captures the store without reading state, executing the task, or configuring its environment.
     /// For effects that also conform to `EnvironmentEffect`, compatible middleware dependencies are assigned during execution.
     ///
-    /// - Parameter store: Any store implementation providing synchronized, synchronous state snapshots.
+    /// - Parameter store: Any store implementation providing actor-isolated state snapshots.
     init(store: any Store<State>) {
         self.init(state: { [store] in
-            store.currentState
+            await store.state
         })
     }
 }
