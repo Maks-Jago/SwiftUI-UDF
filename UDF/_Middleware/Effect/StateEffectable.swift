@@ -14,38 +14,42 @@ import Foundation
 
 /// An action-producing Combine effect that can read fresh snapshots of application state.
 ///
-/// Implement `upstream` to build a publisher with `any Action` output and a `Never` failure type. Call `state()` wherever the
-/// pipeline needs fresh state, including inside a later `flatMap`. Each call synchronously reads the latest committed snapshot;
-/// it does not observe state changes or wait for queued actions to finish. The reader does not expose the store or dispatch.
+/// Implement `upstream` to build a publisher with `any Action` output and a `Never` failure type. Subscribe to `statePublisher`
+/// wherever the pipeline needs fresh state, including inside a later `flatMap`. A store-backed publisher asynchronously reads
+/// one snapshot per subscription; it does not continuously observe state changes or expose the store or dispatch.
 ///
 /// State effects use the standard Combine `execute` and `run` overloads. To receive compatible middleware dependencies,
-/// also conform to `EnvironmentEffect`; the state reader is supplied during initialization. Convert failures and missing-input
+/// also conform to `EnvironmentEffect`; the state publisher is supplied during initialization. Convert failures and missing-input
 /// conditions into actions within `upstream`.
 ///
 /// ## Example
 ///
-/// Read the token directly in `upstream`, then build the request publisher using the injected environment.
+/// Read the token from `statePublisher`, then build the request publisher using the injected environment.
 /// A missing token produces a cancellation action so the flow can leave its loading state.
 ///
 /// ```swift
 /// private extension MessageMiddleware {
-///     struct MessageStateEffectable: StateEffectInitializable, EnvironmentEffect, Sendable {
+///     struct MessageStateEffectable: StateEffectInitializable, EnvironmentEffect {
 ///         var environment: LoadMessageEnvironment!
-///         var state: @Sendable () -> AppState
+///         let statePublisher: AnyPublisher<AppState, Never>
 ///
-///         init(state: @escaping @Sendable () -> AppState) {
-///             self.state = state
+///         init(statePublisher: AnyPublisher<AppState, Never>) {
+///             self.statePublisher = statePublisher
 ///         }
 ///
 ///         var upstream: AnyPublisher<any Action, Never> {
-///             guard let token = state().userForm.currentUser?.token else {
-///                 return Just(Actions.DidCancelEffect(by: Cancellation.message) as any Action)
-///                     .eraseToAnyPublisher()
-///             }
+///             statePublisher
+///                 .flatMap { state -> AnyPublisher<any Action, Never> in
+///                     guard let token = state.userForm.currentUser?.token else {
+///                         return Just(Actions.DidCancelEffect(by: Cancellation.message) as any Action)
+///                             .eraseToAnyPublisher()
+///                     }
 ///
-///             return environment.loadMessage(token: token)
-///                 .map { message in
-///                     Actions.DidLoadItem(item: Message(content: message), id: MessageFlow.id) as any Action
+///                     return environment.loadMessage(token: token)
+///                         .map { message in
+///                             Actions.DidLoadItem(item: Message(content: message), id: MessageFlow.id) as any Action
+///                         }
+///                         .eraseToAnyPublisher()
 ///                 }
 ///                 .eraseToAnyPublisher()
 ///         }
@@ -57,28 +61,26 @@ public protocol StateEffectable: Effectable {
     /// The application state read by this effect.
     associatedtype State: AppReducer
 
-    /// Reads a fresh snapshot. Call again when a later pipeline step needs updated state.
-    var state: @Sendable () -> State { get }
+    /// Supplies state snapshots. Subscribe again when a later pipeline step needs updated state.
+    var statePublisher: AnyPublisher<State, Never> { get }
 }
 
 public extension StateEffectInitializable {
-    /// Creates an effect with a synchronous state reader for the supplied store.
+    /// Creates an effect with a state publisher for the supplied store.
     ///
-    /// Captures the store and delegates to ``init(state:)``. Each reader call accesses `store.currentState` without caching it.
+    /// Captures the store and delegates to ``init(statePublisher:)``. Each subscription awaits `store.state` without caching it.
     /// Initialization does not read state, subscribe to the effect, or configure its environment.
     /// For effects that also conform to `EnvironmentEffect`, compatible middleware dependencies are assigned during execution.
     ///
-    /// - Parameter store: Any store implementation providing synchronized, synchronous state snapshots.
+    /// - Parameter store: Any store implementation providing actor-isolated state snapshots.
     init(store: any Store<State>) {
-        self.init(state: { [store] in
-            store.currentState
-        })
+        self.init(statePublisher: Publishers.IsolatedState(from: store))
     }
 }
 
-/// A state effect that can be initialized using only a synchronous state reader.
+/// A state effect that can be initialized using only a state publisher.
 ///
-/// Adopt this protocol to receive the default ``init(store:)`` initializer. Implement ``init(state:)`` to store the reader
+/// Adopt this protocol to receive the default ``init(store:)`` initializer. Implement ``init(statePublisher:)`` to store the publisher
 /// and initialize the effect's other properties. Effects with an environment property may need an explicit implementation because
 /// a synthesized memberwise initializer that also accepts an environment does not satisfy this initializer requirement.
 ///
@@ -86,12 +88,12 @@ public extension StateEffectInitializable {
 /// does not configure its dependencies or subscribe to its publisher.
 ///
 /// Effects with additional required inputs, such as a profile name and avatar data, should conform directly to ``StateEffectable``
-/// and provide their own initializer accepting a reader and those inputs. This protocol cannot supply values for those inputs.
+/// and provide their own initializer accepting a publisher and those inputs. This protocol cannot supply values for those inputs.
 public protocol StateEffectInitializable: StateEffectable {
-    /// Creates an effect using the supplied closure as its source of application state.
+    /// Creates an effect using the supplied publisher as its source of application state.
     ///
-    /// Store the reader for use by `upstream`. Call it wherever the effect needs current state.
+    /// Store the publisher for use by `upstream`. Subscribe wherever the effect needs current state.
     ///
-    /// - Parameter state: The reader used to retrieve fresh state snapshots without exposing the store.
-    init(state: @escaping @Sendable () -> State)
+    /// - Parameter statePublisher: The publisher used to retrieve state snapshots without exposing the store.
+    init(statePublisher: AnyPublisher<State, Never>)
 }

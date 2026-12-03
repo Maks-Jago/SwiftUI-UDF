@@ -331,13 +331,16 @@ private extension StateEffectableTests {
             }
         }
 
-        struct IncrementCounterStateEffectable: StateEffectInitializable, Sendable {
-            var state: @Sendable () -> AppState
+        struct IncrementCounterStateEffectable: StateEffectInitializable {
+            var statePublisher: AnyPublisher<AppState, Never>
             
             var upstream: AnyPublisher<any Action, Never> {
-                let value = self.state().counterForm.counter?.value ?? .zero
-                let counter = Counter(value: value + 1)
-                return Just(Actions.DidLoadItem(item: counter, id: CounterFlow.id) as any Action)
+                statePublisher
+                    .map { state in
+                        let value = state.counterForm.counter?.value ?? .zero
+                        let counter = Counter(value: value + 1)
+                        return Actions.DidLoadItem(item: counter, id: CounterFlow.id) as any Action
+                    }
                     .delay(for: .milliseconds(500), scheduler: DispatchQueue.global())
                     .eraseToAnyPublisher()
             }
@@ -410,23 +413,27 @@ private extension StateEffectableTests {
             }
         }
 
-        struct MessageStateEffectable: StateEffectInitializable, EnvironmentEffect, Sendable {
+        struct MessageStateEffectable: StateEffectInitializable, EnvironmentEffect {
             var environment: LoadMessageEnvironment!
-            var state: @Sendable () -> AppState
+            var statePublisher: AnyPublisher<AppState, Never>
             
-            init(state: @escaping @Sendable () -> AppState) {
-                self.state = state
+            init(statePublisher: AnyPublisher<AppState, Never>) {
+                self.statePublisher = statePublisher
             }
             
             var upstream: AnyPublisher<any Action, Never> {
-                guard let token = state().userForm.currentUser?.token else {
-                    return Just(Actions.DidCancelEffect(by: Cancellation.message) as any Action)
-                        .eraseToAnyPublisher()
-                }
-                
-                return environment.loadMessage(token: token)
-                    .map { message in
-                        Actions.DidLoadItem(item: Message(content: message), id: MessageFlow.id) as any Action
+                statePublisher
+                    .flatMap { state -> AnyPublisher<any Action, Never> in
+                        guard let token = state.userForm.currentUser?.token else {
+                            return Just(Actions.DidCancelEffect(by: Cancellation.message) as any Action)
+                                .eraseToAnyPublisher()
+                        }
+
+                        return environment.loadMessage(token: token)
+                            .map { message in
+                                Actions.DidLoadItem(item: Message(content: message), id: MessageFlow.id) as any Action
+                            }
+                            .eraseToAnyPublisher()
                     }
                     .eraseToAnyPublisher()
             }
@@ -490,45 +497,48 @@ private extension StateEffectableTests {
         
         struct UpdateMyProfileEffectable: StateEffectable, EnvironmentEffect {
             var environment: ProfileEnvironment!
-            let state: @Sendable () -> State
+            let statePublisher: AnyPublisher<AppState, Never>
             let fullName: String
             let avatarData: Data
             
             init(store: any Store<State>, fullName: String, avatarData: Data) {
                 self.fullName = fullName
                 self.avatarData = avatarData
-                self.state = { [store] in store.currentState }
+                self.statePublisher = Publishers.IsolatedState(from: store)
             }
-            
+
             var upstream: AnyPublisher<any Action, Never> {
-                guard
-                    let token = state().userForm.currentUser?.token
-                else {
-                    return Just(Actions.DidCancelEffect(by: Cancellation.update) as any Action)
-                        .eraseToAnyPublisher()
-                }
-                
-                return environment.uploadAvatar(token, avatarData)
-                    .map { url in
-                        Actions.DidLoadItem(item: url, id: MessageFlow.id) as any Action
-                    }
-                    .eraseToAnyPublisher()
-                    .compactMap { action -> URL? in
-                        guard let urlAction = action as? Actions.DidLoadItem<URL> else {
-                            return nil
-                        }
-                        return urlAction.item
-                    }
-                    .flatMap { url -> AnyPublisher<any Action, Never> in
-                        guard
-                            let token = state().userForm.currentUser?.token
-                        else {
+                statePublisher
+                    .flatMap { state -> AnyPublisher<any Action, Never> in
+                        guard let token = state.userForm.currentUser?.token else {
                             return Just(Actions.DidCancelEffect(by: Cancellation.update) as any Action)
                                 .eraseToAnyPublisher()
                         }
-                        return environment.updateProfile(token, fullName, url)
-                            .map { user in
-                                Actions.DidLoadItem(item: user) as any Action
+
+                        return environment.uploadAvatar(token, avatarData)
+                            .map { url in
+                                Actions.DidLoadItem(item: url, id: MessageFlow.id) as any Action
+                            }
+                            .eraseToAnyPublisher()
+                            .compactMap { action -> URL? in
+                                guard let urlAction = action as? Actions.DidLoadItem<URL> else {
+                                    return nil
+                                }
+                                return urlAction.item
+                            }
+                            .flatMap { url in
+                                statePublisher.map { (state: $0, url: url) }
+                            }
+                            .flatMap { state, url -> AnyPublisher<any Action, Never> in
+                                guard let token = state.userForm.currentUser?.token else {
+                                    return Just(Actions.DidCancelEffect(by: Cancellation.update) as any Action)
+                                        .eraseToAnyPublisher()
+                                }
+                                return environment.updateProfile(token, fullName, url)
+                                    .map { user in
+                                        Actions.DidLoadItem(item: user) as any Action
+                                    }
+                                    .eraseToAnyPublisher()
                             }
                             .eraseToAnyPublisher()
                     }
