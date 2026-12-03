@@ -87,7 +87,6 @@ import UDFSwiftTesting
             return state.messageForm.message == StateEffectableTests.fullMessage && state.messageFlow == .none
         }
         #expect(success, "Delayed PureEffect should load the message using the injected middleware environment and reset the flow")
-        await store.wait()
     }
 
     @Test("Middleware cancels StateEffectable when the token is missing")
@@ -559,9 +558,11 @@ extension StateEffectableTests {
     }
 
     struct LoadLastMessage: LoadMessageEnvironment {
+        private let queue = DispatchQueue(label: "StateEffectableTests.LoadLastMessage")
+
         func loadMessage(token: String) -> AnyPublisher<String, Never> {
             return Just(StateEffectableTests.fullMessage)
-                .delay(for: .seconds(1), scheduler: DispatchQueue.global())
+                .delay(for: .seconds(1), scheduler: queue)
                 .eraseToAnyPublisher()
         }
     }
