@@ -100,6 +100,10 @@ private extension InternalStore {
             mutate(state: reduceResult.newState, animation: nil)
         }
 
+        // An effect result releases its cancellation id here: on the middleware's queue, the release runs after every
+        // observe queued by earlier reductions and before the middleware sees this reduction.
+        action.release?()
+
         let middlewaresSnapshot = Array(self.middlewares)
         for anyMiddleware in middlewaresSnapshot {
             let middleware = anyMiddleware.middleware
@@ -143,7 +147,7 @@ private extension InternalStore {
         functionName: String,
         lineNumber: Int
     ) -> [InternalAction] {
-        let internalAction: InternalAction = {
+        var internalAction: InternalAction = {
             if let internalAction = action as? InternalAction {
                 return internalAction
             }
@@ -156,16 +160,30 @@ private extension InternalStore {
             )
         }()
 
-        let delayedActions = internalAction.findDelayedActions()
+        // The release travels with exactly one of the returned units, so it is called once.
+        let release = internalAction.release
+        internalAction.release = nil
+
+        var delayedActions = internalAction.findDelayedActions()
         let filteredActions = internalAction.unwrapActions(isIncluded: { $0.delay == nil })
 
         if !filteredActions.isEmpty {
-            return [InternalAction(
+            var immediateAction = InternalAction(
                 ActionGroup(internalActions: filteredActions),
                 fileName: fileName,
                 functionName: functionName,
                 lineNumber: lineNumber
-            )] + delayedActions
+            )
+            immediateAction.release = release
+            return [immediateAction] + delayedActions
+        }
+
+        if let release {
+            if let lastIndex = delayedActions.indices.last {
+                delayedActions[lastIndex].release = release
+            } else {
+                release()
+            }
         }
 
         return delayedActions

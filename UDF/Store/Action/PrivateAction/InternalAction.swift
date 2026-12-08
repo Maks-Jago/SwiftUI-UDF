@@ -11,6 +11,12 @@ struct InternalAction: Action {
     var silent: Bool
     var delay: Delay?
 
+    /// Called by the store on its actor once this action has been reduced, before middlewares are notified.
+    ///
+    /// A middleware sets it on the result of an effect to release the effect's cancellation id only after the result
+    /// is in the state. It is not part of the action's value: equality ignores it.
+    var release: (@Sendable () -> Void)?
+
     private let actionDescription: String
 
     init(
