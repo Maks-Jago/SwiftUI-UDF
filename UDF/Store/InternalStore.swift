@@ -100,8 +100,9 @@ private extension InternalStore {
             mutate(state: reduceResult.newState, animation: nil)
         }
 
-        // An effect result releases its cancellation id here: on the middleware's queue, the release runs after every
-        // observe queued by earlier reductions and before the middleware sees this reduction.
+        // An effect result releases its cancellation id here. On a serial middleware queue the release runs after every
+        // block queued by earlier reductions and before the reduce and observe blocks queued below for this reduction.
+        // An animated action in the batch has already notified middlewares mid-batch, before the release.
         action.release?()
 
         let middlewaresSnapshot = Array(self.middlewares)
@@ -178,9 +179,16 @@ private extension InternalStore {
             return [immediateAction] + delayedActions
         }
 
+        // A result made only of delayed actions releases with the one reduced first: the shortest delay. On a tie the
+        // first in group order wins; `findDelayedActions` walks a stack, so it lists actions in reverse group order.
         if let release {
-            if let lastIndex = delayedActions.indices.last {
-                delayedActions[lastIndex].release = release
+            let firstIndex = delayedActions.indices.min { lhs, rhs in
+                let lhsInterval = delayedActions[lhs].delay?.interval ?? 0
+                let rhsInterval = delayedActions[rhs].delay?.interval ?? 0
+                return lhsInterval != rhsInterval ? lhsInterval < rhsInterval : lhs > rhs
+            }
+            if let firstIndex {
+                delayedActions[firstIndex].release = release
             } else {
                 release()
             }

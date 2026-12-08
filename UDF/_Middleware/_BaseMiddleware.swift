@@ -23,6 +23,11 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     public var store: any Store<State>
 
     /// The dispatch queue used to execute asynchronous operations.
+    ///
+    /// The store calls `reduce(_:for:)`, `observe(state:)` and `cancelAll()` on this queue, and the middleware releases
+    /// the cancellation identifier of a finished effect on it. The order the cancellation docs describe (an identifier
+    /// is free again before the middleware handles the reduction of the effect's result) holds only when the queue is
+    /// serial, such as the default one.
     public var queue: DispatchQueue
 
     // MARK: - Initialization
@@ -63,7 +68,11 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     /// - Returns: An action representing the error.
     public typealias ErrorMapper<Id> = @Sendable (_ id: Id, _ error: Error) -> any Action
 
-    /// A dictionary to track ongoing tasks by their unique identifiers, allowing for cancellation.
+    /// The tasks and subscriptions of the registered effects, by cancellation identifier.
+    ///
+    /// An effect is registered from the moment `execute` or `run` accepts it until its registration is released (see
+    /// those methods), so the dictionary also lists an effect that has finished while the store has not yet reduced its
+    /// result. It omits an effect that `execute` or `run` is still setting up and that has no task or subscription yet.
     public var cancellations: [AnyHashable: CancellableTask] {
         cancellationsBox.withLockUnchecked { box in
             box.cancellations
@@ -84,8 +93,14 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     /// with the same identifier runs. The cancelled effect's later actions, `Actions.DidCancelEffect` among them, do not
     /// release the new effect's registration.
     ///
+    /// The method also returns `true` in two cases where nothing is left to stop:
+    /// - while `execute` or `run` is still setting the effect up: its task or subscription is cancelled as soon as it
+    ///   exists;
+    /// - after the effect has finished and dispatched its result, but before the store has reduced it: the result is
+    ///   still reduced, and no `Actions.DidCancelEffect` follows.
+    ///
     /// - Parameter cancellation: The unique identifier for the task to be canceled.
-    /// - Returns: A Boolean indicating whether the task was successfully canceled.
+    /// - Returns: `true` if an effect was registered under the identifier and its registration was removed.
     @discardableResult
     open func cancel(by cancellation: some Hashable) -> Bool {
         let anyId = AnyHashable(cancellation)
@@ -140,7 +155,9 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     /// completion.
     /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
     ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
-    ///   it is cancelled with `cancel(by:)`.
+    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
+    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
+    ///   the part with the shortest delay is.
     open func execute<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -207,7 +224,9 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     /// completion.
     /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
     ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
-    ///   it is cancelled with `cancel(by:)`.
+    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
+    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
+    ///   the part with the shortest delay is.
     open func execute(
         _ effect: some PureEffect & ErasableToEffect,
         cancellation: some Hashable,
@@ -275,7 +294,9 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   use the explicit `mapAction:` and `dispatchFilter:` argument labels.
     /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
     ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
-    ///   it is cancelled with `cancel(by:)`.
+    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
+    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
+    ///   the part with the shortest delay is.
     open func run<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -344,7 +365,9 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     /// - Note: A trailing closure receiving one action supplies `mapAction` and must return the action to dispatch.
     /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
     ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
-    ///   it is cancelled with `cancel(by:)`.
+    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
+    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
+    ///   the part with the shortest delay is.
     open func run<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -415,7 +438,9 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///
     /// - Note: This method makes use of the `execute` method that handles `ConcurrencyBlockEffect` objects.
     /// - Important: An active task with the same cancellation identifier prevents a second task. A task stays active until
-    ///   the store has reduced the action it dispatches, or until it is cancelled with `cancel(by:)`.
+    ///   the store has reduced the action it dispatches, or until it is cancelled with `cancel(by:)`. This assumes a
+    ///   serial `queue` (see ``queue``). An action with an immediate part and delayed parts counts as reduced once its
+    ///   immediate part is; an action made only of delayed parts, once the part with the shortest delay is.
     open func execute(
         flowId: AnyHashable,
         cancellation: some Hashable & Sendable,
@@ -466,7 +491,9 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   - lineNumber: The calling line recorded with dispatched actions. Defaults to `#line`.
     ///
     /// - Important: An active task with the same cancellation identifier prevents a second task. A task stays active until
-    ///   the store has reduced the action it dispatches, or until it is cancelled with `cancel(by:)`.
+    ///   the store has reduced the action it dispatches, or until it is cancelled with `cancel(by:)`. This assumes a
+    ///   serial `queue` (see ``queue``). An action with an immediate part and delayed parts counts as reduced once its
+    ///   immediate part is; an action made only of delayed parts, once the part with the shortest delay is.
     open func execute(
         effect: some ConcurrencyEffect,
         flowId: AnyHashable,
@@ -731,6 +758,8 @@ private extension _BaseMiddleware {
                 return
             }
 
+            // The check keys on the concrete `InternalStore`: a store that wraps it must forward the release, or the
+            // release falls back to running right after dispatch, the timing before the result is reduced.
             if let release, self.store is InternalStore<State> {
                 var internalAction = (action as? InternalAction) ?? InternalAction(
                     action,
@@ -830,7 +859,9 @@ private extension _BaseMiddleware {
     ///
     /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
     ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
-    ///   it is cancelled with `cancel(by:)`.
+    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
+    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
+    ///   the part with the shortest delay is.
     func execute<E>(
         _ effect: E,
         cancellation: some Hashable,

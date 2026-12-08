@@ -7,15 +7,17 @@ import os
 
 /// Regression tests for https://github.com/Maks-Jago/SwiftUI-UDF/issues/176.
 ///
-/// A middleware releases the cancellation id of an effect before the store reduces the effect's result
-/// (or `Actions.DidCancelEffect`). An `observe(state:)` call triggered in that window by another change in the
-/// middleware's scope still sees the flow in `.loading`, finds no running effect and starts the effect again.
+/// Before the fix, a middleware released the cancellation id of an effect before the store reduced the effect's
+/// result. An `observe(state:)` call triggered in that window by another change in the middleware's scope still saw
+/// the flow in `.loading`, found no running effect and started the effect again. The id is now released once the
+/// result is reduced, and every registration carries a token, so a late completion releases only its own.
 ///
-/// The re-entry tests (`concurrencyEffectsRunOncePerStart`, `combineEffectsRunOncePerStart`) capture the bug, and
-/// `staleCompletionDoesNotReleaseNewerEffect` captures a completion of a cancelled effect that frees the id of the
-/// effect started after it. The guards (`cancelAndRestartInOneReductionStartsNewEffect`,
-/// `pollingEffectRunsOncePerTick`, `restartAfterCompletionRunsEffectAgain`,
-/// `immediateEffectDoesNotLeaveStaleCancellation`) pin the behaviour a fix must keep.
+/// The re-entry tests (`concurrencyEffectsRunOncePerStart`, `combineEffectsRunOncePerStart`) and
+/// `staleCompletionDoesNotReleaseNewerEffect` cover those cases. The guards (`cancelAndRestartInOneReductionStartsNewEffect`,
+/// `pollingEffectRunsOncePerTick`, `combinePollingEffectRunsOncePerTick`, `restartAfterCompletionRunsEffectAgain`,
+/// `immediateEffectDoesNotLeaveStaleCancellation`, `runStreamKeepsIdUntilCompletedAndReduced`,
+/// `resultWithImmediatePartReleasesWithIt`, `delayedOnlyResultReleasesWithShortestDelay`,
+/// `customStoreReleasesRightAfterDispatch`) pin the behaviour around it.
 @Suite struct MiddlewareEffectReentryTests {
     // MARK: - Re-entry before the result is reduced
 
@@ -132,7 +134,7 @@ import os
         #expect(await store.state.runs.flowAResults == 2, "The second start must run effect A once more")
     }
 
-    @Test("An effect that returns at once leaves no cancellation behind (B-03)")
+    @Test("An effect that returns at once leaves no cancellation behind")
     func immediateEffectDoesNotLeaveStaleCancellation() async throws {
         let store = await TestStore(initial: AppState())
         let subscribed = OSAllocatedUnfairLock<ImmediateFlowMiddleware?>(initialState: nil)
@@ -153,8 +155,7 @@ import os
                 break
             }
 
-            // The task removes its cancellation just after it queues the result, so `store.wait()` may return
-            // a moment before the removal; only a cancellation that never goes away is stale.
+            // `store.wait()` covers the release of the cancellation, so a cancellation left here is stale.
             guard await waitForCondition(timeout: 1, condition: { middleware.cancellations.isEmpty }) else {
                 break
             }
@@ -163,6 +164,138 @@ import os
         #expect(middleware.cancellations.isEmpty, "A finished effect must not leave its cancellation registered")
         #expect(await store.state.runs.flowAResults == cycles, "Every start must run the immediate effect")
         #expect(await store.state.flowA == .done, "Flow A must not stay in .loading after a start")
+    }
+
+    @Test("A Combine polling flow that re-enters loading from its own result runs the effect once per tick")
+    func combinePollingEffectRunsOncePerTick() async {
+        let store = await TestStore(initial: AppState())
+        await store.subscribe(CombinePollingMiddleware.self)
+
+        await store.dispatch(Actions.StartPolling())
+        let success = await waitForCondition { await store.state.polling == .done }
+        await store.wait()
+
+        #expect(success, "Polling should finish after three ticks")
+        #expect(await store.state.runs.pollingTicks == 3, "The polling effect must run exactly three times")
+    }
+
+    @Test("A run stream keeps its id until it has completed and its last value is reduced")
+    func runStreamKeepsIdUntilCompletedAndReduced() async throws {
+        let probe = StreamProbe()
+        let store = await TestStore(initial: AppState())
+        let subscribed = OSAllocatedUnfairLock<StreamMiddleware?>(initialState: nil)
+        await store.subscribe(buildMiddlewares: { store in
+            let middleware = StreamMiddleware(store: store, environment: probe)
+            subscribed.withLock { $0 = middleware }
+            return [middleware]
+        })
+        let middleware = try #require(subscribed.withLock { $0 })
+
+        await store.dispatch(Actions.StartStream())
+        var success = await waitForCondition { probe.subscriptions == 1 }
+        #expect(success, "The stream should be subscribed")
+
+        probe.send(Actions.StreamValue())
+        probe.send(Actions.StreamValue())
+        success = await waitForCondition { await store.state.runs.streamValues == 2 }
+        #expect(success, "Both values should be reduced")
+        await store.wait()
+        #expect(middleware.cancellations[Cancellation.stream] != nil, "A stream that has not completed keeps its id")
+
+        // A second start while the stream is open must be dropped. `Ping` is handled on the middleware's queue after
+        // any subscription the second start could have queued.
+        await store.dispatch(Actions.StartStream())
+        await store.dispatch(Actions.Ping())
+        success = await waitForCondition { probe.pings == 1 }
+        #expect(success, "The middleware should handle the ping")
+        #expect(probe.subscriptions == 1, "A start while the stream keeps its id must be dropped")
+
+        probe.send(Actions.StreamValue())
+        probe.finish()
+        success = await waitForCondition { await store.state.runs.streamValues == 3 }
+        #expect(success, "The last value should be reduced")
+        success = await waitForCondition { middleware.cancellations.isEmpty }
+        #expect(success, "The id should be released once the stream has completed and its last value is reduced")
+
+        await store.dispatch(Actions.StartStream())
+        await store.dispatch(Actions.Ping())
+        success = await waitForCondition { probe.pings == 2 }
+        #expect(success, "The middleware should handle the second ping")
+        #expect(probe.subscriptions == 2, "A start after the release must be accepted")
+    }
+
+    @Test("A result with an immediate and a delayed part frees the id once the immediate part is reduced")
+    func resultWithImmediatePartReleasesWithIt() async {
+        let probe = EffectProbe()
+        let store = await TestStore(initial: AppState())
+        await store.subscribe(DelayedResultMiddleware.self, environment: probe)
+
+        // The middleware starts the effect again from the reduce of the immediate part, a second before the delayed
+        // part lands.
+        await store.dispatch(Actions.StartMixedResult())
+        var success = await waitForCondition { probe.effectStarts == 2 }
+        #expect(success, "A start from the reduce of the immediate part must run the effect")
+
+        // Wait for the delayed parts without blocking a thread for the whole delay, then for the rest.
+        success = await waitForCondition { await store.state.runs.mixedDelayed == 2 }
+        await store.wait()
+
+        #expect(success, "Both delayed parts should be reduced")
+        #expect(probe.idTaken(at: .immediatePart) == false, "The id must be free once the immediate part is reduced")
+        #expect(await store.state.runs.mixedImmediate == 2)
+    }
+
+    @Test("A result made only of delayed parts frees the id once its shortest delay is reduced")
+    func delayedOnlyResultReleasesWithShortestDelay() async {
+        let probe = EffectProbe()
+        let store = await TestStore(initial: AppState())
+        await store.subscribe(DelayedResultMiddleware.self, environment: probe)
+
+        await store.dispatch(Actions.StartDelayedOnlyResult())
+        var success = await waitForCondition { probe.effectStarts >= 1 }
+        #expect(success, "The effect should start")
+
+        // The middleware reads the id and the state in one block. If the shorter part is not reduced yet, the id must be
+        // taken; if this test ran late and the part is reduced already, the check says nothing, because the restart
+        // from that part has taken the id again.
+        await store.dispatch(Actions.CheckDelayedId())
+
+        // The middleware starts the effect again from the reduce of the shorter part.
+        success = await waitForCondition { probe.effectStarts == 2 }
+        #expect(success, "A start from the reduce of the shorter part must run the effect")
+
+        // Wait for the longer parts without blocking a thread for the whole delay, then for the rest.
+        success = await waitForCondition { await store.state.runs.longDelayed == 2 }
+        await store.wait()
+        #expect(success, "Both longer parts should be reduced")
+
+        if let idTaken = probe.idTaken(at: .beforeShortPart) {
+            #expect(idTaken, "The id must stay taken until the shorter part is reduced")
+        }
+        #expect(probe.idTaken(at: .shortPart) == false, "The id must be free once the shorter part is reduced")
+        #expect(await store.state.runs.shortDelayed == 2)
+    }
+
+    @Test("A store that is not the library's own store gets the release right after dispatch")
+    func customStoreReleasesRightAfterDispatch() async {
+        let store = RecordingStore()
+        let middleware = ConcurrencyFlowsMiddleware(store: store, environment: ())
+        let loading: AppState = {
+            var state = AppState()
+            state.flowA = .loading
+            return state
+        }()
+
+        // The recording store never reduces, so only the fallback can release the id.
+        middleware.queue.async { middleware.observe(state: loading) }
+        var success = await waitForCondition { store.flowADoneCount == 1 }
+        #expect(success, "The store should receive the first result")
+        success = await waitForCondition { middleware.cancellations.isEmpty }
+        #expect(success, "The id should be released right after the result is dispatched")
+
+        middleware.queue.async { middleware.observe(state: loading) }
+        success = await waitForCondition { store.flowADoneCount == 2 }
+        #expect(success, "A second start after the release must run the effect again")
     }
 }
 
@@ -266,6 +399,11 @@ extension MiddlewareEffectReentryTests {
         var searchResults = 0
         var gatedResults = 0
         var gatedCancellations = 0
+        var streamValues = 0
+        var mixedImmediate = 0
+        var mixedDelayed = 0
+        var shortDelayed = 0
+        var longDelayed = 0
 
         mutating func reduce(_ action: some Action) {
             switch action {
@@ -284,6 +422,21 @@ extension MiddlewareEffectReentryTests {
             case is Actions.GatedEffectDone:
                 gatedResults += 1
 
+            case is Actions.StreamValue:
+                streamValues += 1
+
+            case is Actions.MixedImmediatePart:
+                mixedImmediate += 1
+
+            case is Actions.MixedDelayedPart:
+                mixedDelayed += 1
+
+            case is Actions.ShortDelayedPart:
+                shortDelayed += 1
+
+            case is Actions.LongDelayedPart:
+                longDelayed += 1
+
             case let action as Actions.DidCancelEffect where action.cancellation == Cancellation.gated:
                 gatedCancellations += 1
 
@@ -294,7 +447,7 @@ extension MiddlewareEffectReentryTests {
     }
 
     enum Cancellation: Hashable, Sendable {
-        case flowA, flowB, polling, search, gated
+        case flowA, flowB, polling, search, gated, stream, delayedResult
     }
 }
 
@@ -310,6 +463,16 @@ private extension Actions {
     struct RunGatedEffect: Action {}
     struct CancelGatedEffect: Action {}
     struct GatedEffectDone: Action {}
+    struct StartStream: Action {}
+    struct StreamValue: Action {}
+    struct Ping: Action {}
+    struct StartMixedResult: Action {}
+    struct MixedImmediatePart: Action {}
+    struct MixedDelayedPart: Action {}
+    struct StartDelayedOnlyResult: Action {}
+    struct CheckDelayedId: Action {}
+    struct ShortDelayedPart: Action {}
+    struct LongDelayedPart: Action {}
 }
 
 // MARK: - Middlewares
@@ -444,6 +607,99 @@ private extension MiddlewareEffectReentryTests {
         }
     }
 
+    final class CombinePollingMiddleware: Middleware<AppState>, @unchecked Sendable {
+        var environment: Void!
+
+        func scope(for state: AppState) -> Scope {
+            state.polling
+        }
+
+        func observe(state: AppState) {
+            if case .loading = state.polling {
+                execute(Effect(action: Actions.PollingTick()), cancellation: Cancellation.polling)
+            }
+        }
+    }
+
+    /// Runs the test's stream on `StartStream` and records each `Ping` it handles.
+    final class StreamMiddleware: Middleware<AppState>, @unchecked Sendable {
+        var environment: StreamProbe!
+
+        static func buildLiveEnvironment(for store: some Store<AppState>) -> StreamProbe { StreamProbe() }
+        static func buildTestEnvironment(for store: some Store<AppState>) -> StreamProbe { StreamProbe() }
+
+        func reduce(_ action: some Action, for state: AppState) {
+            switch action {
+            case is Actions.StartStream:
+                run(environment.publisher, cancellation: Cancellation.stream)
+
+            case is Actions.Ping:
+                environment.recordPing()
+
+            default:
+                break
+            }
+        }
+    }
+
+    /// Starts effects whose results carry delayed parts. From the reduce of the first effect's earliest part it reads
+    /// whether the id is taken and starts the effect again.
+    final class DelayedResultMiddleware: Middleware<AppState>, @unchecked Sendable {
+        var environment: EffectProbe!
+
+        static func buildLiveEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+        static func buildTestEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+
+        private var isIdTaken: Bool {
+            cancellations[Cancellation.delayedResult] != nil
+        }
+
+        func reduce(_ action: some Action, for state: AppState) {
+            switch action {
+            case is Actions.StartMixedResult:
+                startMixedResult()
+
+            case is Actions.MixedImmediatePart where environment.effectStarts == 1:
+                environment.record(idTaken: isIdTaken, at: .immediatePart)
+                startMixedResult()
+
+            case is Actions.StartDelayedOnlyResult:
+                startDelayedOnlyResult()
+
+            case is Actions.CheckDelayedId where state.runs.shortDelayed == 0:
+                environment.record(idTaken: isIdTaken, at: .beforeShortPart)
+
+            case is Actions.ShortDelayedPart where environment.effectStarts == 1:
+                environment.record(idTaken: isIdTaken, at: .shortPart)
+                startDelayedOnlyResult()
+
+            default:
+                break
+            }
+        }
+
+        private func startMixedResult() {
+            execute(flowId: AnyHashable(Cancellation.delayedResult), cancellation: Cancellation.delayedResult) { [environment] _ in
+                environment!.recordEffectStart()
+                return ActionGroup {
+                    Actions.MixedImmediatePart()
+                    Actions.MixedDelayedPart().with(delay: 1)
+                }
+            }
+        }
+
+        private func startDelayedOnlyResult() {
+            // The longer delay is listed first.
+            execute(flowId: AnyHashable(Cancellation.delayedResult), cancellation: Cancellation.delayedResult) { [environment] _ in
+                environment!.recordEffectStart()
+                return ActionGroup {
+                    Actions.LongDelayedPart().with(delay: 1.5)
+                    Actions.ShortDelayedPart().with(delay: 0.5)
+                }
+            }
+        }
+    }
+
     final class ImmediateFlowMiddleware: Middleware<AppState>, @unchecked Sendable {
         var environment: Void!
 
@@ -462,6 +718,31 @@ private extension MiddlewareEffectReentryTests {
     }
 }
 
+// MARK: - Custom store
+
+private extension MiddlewareEffectReentryTests {
+    /// A minimal store of the app's own: it records the results it receives and never reduces them.
+    actor RecordingStore: Store {
+        var state = AppState()
+
+        private let flowADone = OSAllocatedUnfairLock(initialState: 0)
+
+        nonisolated var flowADoneCount: Int { flowADone.withLock { $0 } }
+
+        nonisolated func dispatch(
+            _ action: some Action,
+            priority: ActionPriority,
+            fileName: String,
+            functionName: String,
+            lineNumber: Int
+        ) {
+            if action is Actions.FlowADone {
+                flowADone.withLock { $0 += 1 }
+            }
+        }
+    }
+}
+
 // MARK: - Probe
 
 extension MiddlewareEffectReentryTests {
@@ -473,6 +754,8 @@ extension MiddlewareEffectReentryTests {
             var effectStarts = 0
             var cancelCalls = 0
             var runRequests = 0
+            var pings = 0
+            var idChecks: [IdCheck: Bool] = [:]
             var openGates: Set<Int> = []
             var gateWaiters: [Int: [CheckedContinuation<Void, Never>]] = [:]
         }
@@ -482,6 +765,7 @@ extension MiddlewareEffectReentryTests {
         var effectStarts: Int { records.withLock { $0.effectStarts } }
         var cancelCalls: Int { records.withLock { $0.cancelCalls } }
         var runRequests: Int { records.withLock { $0.runRequests } }
+        var pings: Int { records.withLock { $0.pings } }
 
         /// Records an effect start and returns its number, counted from 1.
         @discardableResult
@@ -494,6 +778,15 @@ extension MiddlewareEffectReentryTests {
 
         func recordCancel() { records.withLock { $0.cancelCalls += 1 } }
         func recordRunRequest() { records.withLock { $0.runRequests += 1 } }
+        func recordPing() { records.withLock { $0.pings += 1 } }
+
+        /// Where a middleware read whether the cancellation id was taken.
+        enum IdCheck: Hashable, Sendable {
+            case immediatePart, beforeShortPart, shortPart
+        }
+
+        func record(idTaken: Bool, at check: IdCheck) { records.withLock { $0.idChecks[check] = idTaken } }
+        func idTaken(at check: IdCheck) -> Bool? { records.withLock { $0.idChecks[check] } }
 
         func waitForGate(_ gate: Int) async {
             await withCheckedContinuation { continuation in
@@ -517,5 +810,27 @@ extension MiddlewareEffectReentryTests {
             }
             waiters.forEach { $0.resume() }
         }
+    }
+
+    /// Feeds the stream that `StreamMiddleware` runs and counts its subscriptions and the pings the middleware handles.
+    final class StreamProbe: @unchecked Sendable {
+        // `PassthroughSubject` is thread-safe; the counters are guarded by the lock.
+        private let subject = PassthroughSubject<any Action, Never>()
+        private let counters = OSAllocatedUnfairLock(initialState: (subscriptions: 0, pings: 0))
+
+        var subscriptions: Int { counters.withLock { $0.subscriptions } }
+        var pings: Int { counters.withLock { $0.pings } }
+
+        var publisher: AnyPublisher<any Action, Never> {
+            subject
+                .handleEvents(receiveSubscription: { [counters] _ in
+                    counters.withLock { $0.subscriptions += 1 }
+                })
+                .eraseToAnyPublisher()
+        }
+
+        func send(_ action: any Action) { subject.send(action) }
+        func finish() { subject.send(completion: .finished) }
+        func recordPing() { counters.withLock { $0.pings += 1 } }
     }
 }
