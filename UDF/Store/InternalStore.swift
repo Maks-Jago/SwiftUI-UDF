@@ -100,6 +100,11 @@ private extension InternalStore {
             mutate(state: reduceResult.newState, animation: nil)
         }
 
+        // An effect result releases its cancellation id here. On a serial middleware queue the release runs after every
+        // block queued by earlier reductions and before the reduce and observe blocks queued below for this reduction.
+        // An animated action in the batch has already notified middlewares mid-batch, before the release.
+        action.release?()
+
         let middlewaresSnapshot = Array(self.middlewares)
         for anyMiddleware in middlewaresSnapshot {
             let middleware = anyMiddleware.middleware
@@ -143,7 +148,7 @@ private extension InternalStore {
         functionName: String,
         lineNumber: Int
     ) -> [InternalAction] {
-        let internalAction: InternalAction = {
+        var internalAction: InternalAction = {
             if let internalAction = action as? InternalAction {
                 return internalAction
             }
@@ -156,16 +161,37 @@ private extension InternalStore {
             )
         }()
 
-        let delayedActions = internalAction.findDelayedActions()
+        // The release travels with exactly one of the returned units, so it is called once.
+        let release = internalAction.release
+        internalAction.release = nil
+
+        var delayedActions = internalAction.findDelayedActions()
         let filteredActions = internalAction.unwrapActions(isIncluded: { $0.delay == nil })
 
         if !filteredActions.isEmpty {
-            return [InternalAction(
+            var immediateAction = InternalAction(
                 ActionGroup(internalActions: filteredActions),
                 fileName: fileName,
                 functionName: functionName,
                 lineNumber: lineNumber
-            )] + delayedActions
+            )
+            immediateAction.release = release
+            return [immediateAction] + delayedActions
+        }
+
+        // A result made only of delayed actions releases with the one reduced first: the shortest delay. On a tie the
+        // first in group order wins; `findDelayedActions` walks a stack, so it lists actions in reverse group order.
+        if let release {
+            let firstIndex = delayedActions.indices.min { lhs, rhs in
+                let lhsInterval = delayedActions[lhs].delay?.interval ?? 0
+                let rhsInterval = delayedActions[rhs].delay?.interval ?? 0
+                return lhsInterval != rhsInterval ? lhsInterval < rhsInterval : lhs > rhs
+            }
+            if let firstIndex {
+                delayedActions[firstIndex].release = release
+            } else {
+                release()
+            }
         }
 
         return delayedActions
