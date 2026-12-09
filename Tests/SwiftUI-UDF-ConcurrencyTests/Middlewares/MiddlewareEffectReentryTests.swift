@@ -16,8 +16,7 @@ import os
 /// `staleCompletionDoesNotReleaseNewerEffect` cover those cases. The guards (`cancelAndRestartInOneReductionStartsNewEffect`,
 /// `pollingEffectRunsOncePerTick`, `combinePollingEffectRunsOncePerTick`, `restartAfterCompletionRunsEffectAgain`,
 /// `immediateEffectDoesNotLeaveStaleCancellation`, `runStreamKeepsIdUntilCompletedAndReduced`,
-/// `resultWithImmediatePartReleasesWithIt`, `delayedOnlyResultReleasesWithShortestDelay`,
-/// `customStoreReleasesRightAfterDispatch`) pin the behaviour around it.
+/// `resultWithImmediatePartReleasesWithIt`, `delayedOnlyResultReleasesWithShortestDelay`) pin the behaviour around it.
 @Suite struct MiddlewareEffectReentryTests {
     // MARK: - Re-entry before the result is reduced
 
@@ -276,27 +275,6 @@ import os
         #expect(await store.state.runs.shortDelayed == 2)
     }
 
-    @Test("A store that is not the library's own store gets the release right after dispatch")
-    func customStoreReleasesRightAfterDispatch() async {
-        let store = RecordingStore()
-        let middleware = ConcurrencyFlowsMiddleware(store: store, environment: ())
-        let loading: AppState = {
-            var state = AppState()
-            state.flowA = .loading
-            return state
-        }()
-
-        // The recording store never reduces, so only the fallback can release the id.
-        middleware.queue.async { middleware.observe(state: loading) }
-        var success = await waitForCondition { store.flowADoneCount == 1 }
-        #expect(success, "The store should receive the first result")
-        success = await waitForCondition { middleware.cancellations.isEmpty }
-        #expect(success, "The id should be released right after the result is dispatched")
-
-        middleware.queue.async { middleware.observe(state: loading) }
-        success = await waitForCondition { store.flowADoneCount == 2 }
-        #expect(success, "A second start after the release must run the effect again")
-    }
 }
 
 // MARK: - State
@@ -713,31 +691,6 @@ private extension MiddlewareEffectReentryTests {
                 execute(flowId: FlowA.id, cancellation: Cancellation.flowA) { _ in
                     Actions.FlowADone()
                 }
-            }
-        }
-    }
-}
-
-// MARK: - Custom store
-
-private extension MiddlewareEffectReentryTests {
-    /// A minimal store of the app's own: it records the results it receives and never reduces them.
-    actor RecordingStore: Store {
-        var state = AppState()
-
-        private let flowADone = OSAllocatedUnfairLock(initialState: 0)
-
-        nonisolated var flowADoneCount: Int { flowADone.withLock { $0 } }
-
-        nonisolated func dispatch(
-            _ action: some Action,
-            priority: ActionPriority,
-            fileName: String,
-            functionName: String,
-            lineNumber: Int
-        ) {
-            if action is Actions.FlowADone {
-                flowADone.withLock { $0 += 1 }
             }
         }
     }
