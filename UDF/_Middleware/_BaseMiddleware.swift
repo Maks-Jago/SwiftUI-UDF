@@ -23,6 +23,11 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     public var store: any Store<State>
 
     /// The dispatch queue used to execute asynchronous operations.
+    ///
+    /// The store calls `reduce(_:for:)`, `observe(state:)` and `cancelAll()` on this queue, and the middleware releases
+    /// the cancellation identifier of a finished effect on it. The order the cancellation docs describe (an identifier
+    /// is free again before the middleware handles the reduction of the effect's result) holds only when the queue is
+    /// serial, such as the default one.
     public var queue: DispatchQueue
 
     // MARK: - Initialization
@@ -63,7 +68,11 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     /// - Returns: An action representing the error.
     public typealias ErrorMapper<Id> = @Sendable (_ id: Id, _ error: Error) -> any Action
 
-    /// A dictionary to track ongoing tasks by their unique identifiers, allowing for cancellation.
+    /// The tasks and subscriptions of the registered effects, by cancellation identifier.
+    ///
+    /// An effect is registered from the moment `execute` or `run` accepts it until its registration is released (see
+    /// those methods), so the dictionary also lists an effect that has finished while the store has not yet reduced its
+    /// result. It omits an effect that `execute` or `run` is still setting up and that has no task or subscription yet.
     public var cancellations: [AnyHashable: CancellableTask] {
         cancellationsBox.withLockUnchecked { box in
             box.cancellations
@@ -80,26 +89,40 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
 
     /// Cancels an ongoing task identified by the specified cancellation ID.
     ///
+    /// The cancellation identifier is free again as soon as this method returns, so an effect started right after it
+    /// with the same identifier runs. The cancelled effect's later actions, `Actions.DidCancelEffect` among them, do not
+    /// release the new effect's registration.
+    ///
+    /// The method also returns `true` in two cases where nothing is left to stop:
+    /// - while `execute` or `run` is still setting the effect up: its task or subscription is cancelled as soon as it
+    ///   exists;
+    /// - after the effect has finished and dispatched its result, but before the store has reduced it: the result is
+    ///   still reduced, and no `Actions.DidCancelEffect` follows.
+    ///
     /// - Parameter cancellation: The unique identifier for the task to be canceled.
-    /// - Returns: A Boolean indicating whether the task was successfully canceled.
+    /// - Returns: `true` if an effect was registered under the identifier and its registration was removed.
     @discardableResult
     open func cancel(by cancellation: some Hashable) -> Bool {
         let anyId = AnyHashable(cancellation)
 
-        guard let cancellableTask = cancellations[anyId] else {
+        let removed = cancellationsBox.withLockUnchecked { box in
+            box.removeEntry(forKey: anyId)
+        }
+        guard let removed else {
             return false
         }
 
-        cancellableTask.cancel()
-        cancellationsBox.withLockUnchecked { box in
-            box.removeCancellation(forKey: anyId)
-        }
+        // Cancel outside the lock: cancelling a subscription calls its cancel handler synchronously.
+        // An entry whose effect is still being set up has no cancellable yet; `execute` cancels it once it is attached.
+        removed.cancellable?.cancel()
         return true
     }
 
     /// Cancels all ongoing tasks tracked in the `cancellations` dictionary.
     open func cancelAll() {
-        let keys = Array(cancellations.keys)
+        let keys = cancellationsBox.withLockUnchecked { box in
+            box.keys
+        }
         for key in keys {
             cancel(by: key)
         }
@@ -130,7 +153,11 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///
     /// - Note: This method uses Combine's `sink` and `handleEvents` to manage the effect's lifecycle, including cancellation and
     /// completion.
-    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription.
+    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
+    ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
+    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
+    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
+    ///   the part with the shortest delay is.
     open func execute<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -195,7 +222,11 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///
     /// - Note: This method uses Combine's `sink` and `handleEvents` to manage the effect's lifecycle, including cancellation and
     /// completion.
-    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription.
+    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
+    ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
+    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
+    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
+    ///   the part with the shortest delay is.
     open func execute(
         _ effect: some PureEffect & ErasableToEffect,
         cancellation: some Hashable,
@@ -261,7 +292,11 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///
     /// - Note: A trailing closure with `(state, action)` parameters supplies `dispatchFilter`. When supplying both closures,
     ///   use the explicit `mapAction:` and `dispatchFilter:` argument labels.
-    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription.
+    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
+    ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
+    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
+    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
+    ///   the part with the shortest delay is.
     open func run<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -328,7 +363,11 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   - lineNumber: The calling line recorded with dispatched actions. Defaults to `#line`.
     ///
     /// - Note: A trailing closure receiving one action supplies `mapAction` and must return the action to dispatch.
-    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription.
+    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
+    ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
+    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
+    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
+    ///   the part with the shortest delay is.
     open func run<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -398,7 +437,10 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   - task: The asynchronous closure that receives the flow identifier and returns an action.
     ///
     /// - Note: This method makes use of the `execute` method that handles `ConcurrencyBlockEffect` objects.
-    /// - Important: An active task with the same cancellation identifier prevents a second task.
+    /// - Important: An active task with the same cancellation identifier prevents a second task. A task stays active until
+    ///   the store has reduced the action it dispatches, or until it is cancelled with `cancel(by:)`. This assumes a
+    ///   serial `queue` (see ``queue``). An action with an immediate part and delayed parts counts as reduced once its
+    ///   immediate part is; an action made only of delayed parts, once the part with the shortest delay is.
     open func execute(
         flowId: AnyHashable,
         cancellation: some Hashable & Sendable,
@@ -435,7 +477,7 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     /// - Executes the `ConcurrencyEffect`'s asynchronous `task()` method.
     /// - Maps the task's result and cancellation actions before dispatch.
     /// - Converts task errors into actions using `mapError`.
-    /// - Handles cancellation and removes the task's registration when execution finishes.
+    /// - Handles cancellation and removes the task's registration once the store has reduced the action it dispatches.
     ///
     /// - Parameters:
     ///   - effect: The concurrency effect to execute.
@@ -448,7 +490,10 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   - functionName: The calling function recorded with dispatched actions. Defaults to `#function`.
     ///   - lineNumber: The calling line recorded with dispatched actions. Defaults to `#line`.
     ///
-    /// - Important: An active task with the same cancellation identifier prevents a second task.
+    /// - Important: An active task with the same cancellation identifier prevents a second task. A task stays active until
+    ///   the store has reduced the action it dispatches, or until it is cancelled with `cancel(by:)`. This assumes a
+    ///   serial `queue` (see ``queue``). An action with an immediate part and delayed parts counts as reduced once its
+    ///   immediate part is; an action made only of delayed parts, once the part with the shortest delay is.
     open func execute(
         effect: some ConcurrencyEffect,
         flowId: AnyHashable,
@@ -461,8 +506,12 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ) {
         let anyCancellationId = AnyHashable(cancellation)
 
-        // Prevent running the effect if an effect with the same cancellation ID is already in progress
-        guard cancellations[anyCancellationId] == nil else {
+        // Prevent running the effect if an effect with the same cancellation ID is already in progress, and take the ID
+        // in the same lock section, before the task exists.
+        let token = cancellationsBox.withLockUnchecked { box in
+            box.insertEntryIfAbsent(forKey: anyCancellationId)
+        }
+        guard let token else {
             return
         }
 
@@ -470,7 +519,10 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
         let filePosition: FileFunctionLineDescription = (fileName: fileName, functionName: functionName, lineNumber: lineNumber)
         TestGroup.instance(for: store).enter()
 
-        // Start the task and store the cancellation token
+        // The ID is released once the store has reduced the action the task dispatches.
+        let release = makeRelease(forKey: anyCancellationId, token: token)
+
+        // Start the task
         let task = Task { @Sendable [weak self] in
             do {
                 // Execute the effect's task, passing flowId
@@ -478,30 +530,28 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
 
                 // Check if the task was cancelled and dispatch appropriate actions
                 if Task.isCancelled {
-                    self?.dispatch(action: mapAction(Actions.DidCancelEffect(by: cancellation)), filePosition: filePosition)
+                    self?.dispatch(action: mapAction(Actions.DidCancelEffect(by: cancellation)), filePosition: filePosition, release: release)
                 } else {
-                    self?.dispatch(action: mapAction(action), filePosition: filePosition)
+                    self?.dispatch(action: mapAction(action), filePosition: filePosition, release: release)
                 }
 
             } catch {
                 // Handle errors and task cancellation
                 if error is CancellationError {
-                    self?.dispatch(action: mapAction(Actions.DidCancelEffect(by: cancellation)), filePosition: filePosition)
+                    self?.dispatch(action: mapAction(Actions.DidCancelEffect(by: cancellation)), filePosition: filePosition, release: release)
                 } else if !Task.isCancelled {
-                    self?.dispatch(action: mapError(flowId, error), filePosition: filePosition)
+                    self?.dispatch(action: mapError(flowId, error), filePosition: filePosition, release: release)
+                } else {
+                    // Nothing is dispatched, so nothing will release the ID after a reduce.
+                    self?.cancellationsBox.withLockUnchecked { box in
+                        box.removeEntry(forKey: anyCancellationId, token: token)
+                    }
                 }
             }
-
-            // Remove the task from the cancellations dictionary
-            self?.cancellationsBox.withLockUnchecked { box in
-                box.removeCancellation(forKey: anyCancellationId)
-            }
         }
 
-        // Store the task in the cancellations dictionary for future cancellation
-        cancellationsBox.withLockUnchecked { box in
-            box.set(cancellable: task, forKey: anyCancellationId)
-        }
+        // Attach the task to its entry for future cancellation
+        attach(task, forKey: anyCancellationId, token: token)
     }
     
     /// Executes a concurrency effect after assigning compatible middleware dependencies.
@@ -536,42 +586,140 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     /// 
     /// This class enables the safe retrieval and cancellation of tasks across different threads,
     /// ensuring that internal storage is modified only through the established lock.
+    ///
+    /// Each running effect owns one entry under its cancellation identifier. The entry carries a token that is unique
+    /// within the middleware, so a late removal by an effect that was cancelled and replaced never removes the entry of
+    /// the effect that replaced it.
     private class CancellationsBox: @unchecked Sendable {
-        var cancellations: [AnyHashable: CancellableTask] = [:]
-        
-        /// Registers a cancellable task or subscription under the specified identifier.
-        ///
-        /// This method associates an active effect with its cancellation identifier so the middleware can find and cancel it later.
-        /// Assigning an existing identifier replaces its current registration.
-        ///
-        /// This method:
-        /// - Associates the supplied cancellable with its identifier.
-        /// - Replaces any registration already stored under that identifier.
-        ///
-        /// - Parameters:
-        ///   - cancellable: The task or publisher subscription to register.
-        ///   - key: The identifier used to find and cancel the effect.
-        ///
-        /// - Important: Call this method while holding the middleware's cancellation lock.
-        func set(cancellable: CancellableTask, forKey key: AnyHashable) {
-            cancellations[key] = cancellable
+        /// The registration of one effect under its cancellation identifier.
+        struct Entry {
+            /// Identifies this registration among all registrations of the middleware.
+            let token: UInt64
+
+            /// The task or subscription; `nil` while `execute` is still creating it.
+            var cancellable: CancellableTask?
+
+            /// Combine effects: values dispatched to the store and not yet reduced.
+            var pendingValues = 0
+
+            /// Combine effects: whether the publisher has completed.
+            var isCompleted = false
         }
-        
-        /// Removes the cancellation registration associated with the specified identifier.
+
+        private var entries: [AnyHashable: Entry] = [:]
+        private var lastToken: UInt64 = 0
+
+        /// The tasks and subscriptions of the registered effects whose cancellable is already attached.
+        var cancellations: [AnyHashable: CancellableTask] {
+            entries.compactMapValues(\.cancellable)
+        }
+
+        /// The identifiers of all registered effects.
+        var keys: [AnyHashable] {
+            Array(entries.keys)
+        }
+
+        /// Registers a new effect under the identifier unless one is registered already.
         ///
-        /// This method releases the tracked entry when an effect completes or is cancelled, making its identifier available for later work.
-        /// If no registration exists for the identifier, the dictionary remains unchanged.
-        ///
-        /// This method:
-        /// - Finds the registration associated with the identifier.
-        /// - Removes that registration from the tracked cancellations.
-        ///
-        /// - Parameters:
-        ///   - key: The identifier of the registration to remove.
+        /// - Parameter key: The cancellation identifier of the effect.
+        /// - Returns: The token of the new entry, or `nil` if the identifier is taken.
         ///
         /// - Important: Call this method while holding the middleware's cancellation lock.
-        func removeCancellation(forKey key: AnyHashable) {
-            cancellations.removeValue(forKey: key)
+        func insertEntryIfAbsent(forKey key: AnyHashable) -> UInt64? {
+            guard entries[key] == nil else {
+                return nil
+            }
+
+            lastToken &+= 1
+            entries[key] = Entry(token: lastToken)
+            return lastToken
+        }
+
+        /// Attaches the task or subscription to the entry with the token.
+        ///
+        /// - Returns: `false` if that entry is gone (cancelled or finished meanwhile); the caller then cancels the
+        ///   cancellable.
+        ///
+        /// - Important: Call this method while holding the middleware's cancellation lock.
+        func attach(_ cancellable: CancellableTask, forKey key: AnyHashable, token: UInt64) -> Bool {
+            guard entries[key]?.token == token else {
+                return false
+            }
+
+            entries[key]?.cancellable = cancellable
+            return true
+        }
+
+        /// Whether the entry with the token is still registered.
+        ///
+        /// - Important: Call this method while holding the middleware's cancellation lock.
+        func containsEntry(forKey key: AnyHashable, token: UInt64) -> Bool {
+            entries[key]?.token == token
+        }
+
+        /// Removes the entry registered under the identifier, whichever effect owns it (explicit cancel).
+        ///
+        /// - Returns: The removed entry, so its cancellable can be cancelled outside the lock.
+        ///
+        /// - Important: Call this method while holding the middleware's cancellation lock.
+        func removeEntry(forKey key: AnyHashable) -> Entry? {
+            entries.removeValue(forKey: key)
+        }
+
+        /// Removes the entry only if it still carries the token.
+        ///
+        /// - Important: Call this method while holding the middleware's cancellation lock.
+        func removeEntry(forKey key: AnyHashable, token: UInt64) {
+            if entries[key]?.token == token {
+                entries.removeValue(forKey: key)
+            }
+        }
+
+        /// Counts a value about to be dispatched by the Combine effect with the token.
+        ///
+        /// - Returns: `false` if the entry is gone; the value is then not dispatched.
+        ///
+        /// - Important: Call this method while holding the middleware's cancellation lock.
+        func retainValue(forKey key: AnyHashable, token: UInt64) -> Bool {
+            guard entries[key]?.token == token else {
+                return false
+            }
+
+            entries[key]?.pendingValues += 1
+            return true
+        }
+
+        /// Marks one dispatched value of the Combine effect as reduced; removes the entry when the publisher has
+        /// completed and no value is pending.
+        ///
+        /// - Important: Call this method while holding the middleware's cancellation lock.
+        func releaseValue(forKey key: AnyHashable, token: UInt64) {
+            guard var entry = entries[key], entry.token == token else {
+                return
+            }
+
+            entry.pendingValues = max(0, entry.pendingValues - 1)
+            update(entry, forKey: key)
+        }
+
+        /// Marks the Combine effect's publisher as completed; removes the entry when no value is pending.
+        ///
+        /// - Important: Call this method while holding the middleware's cancellation lock.
+        func complete(forKey key: AnyHashable, token: UInt64) {
+            guard var entry = entries[key], entry.token == token else {
+                return
+            }
+
+            entry.isCompleted = true
+            update(entry, forKey: key)
+        }
+
+        private func update(_ entry: Entry, forKey key: AnyHashable) {
+            if entry.isCompleted, entry.pendingValues == 0 {
+                entries.removeValue(forKey: key)
+            } else {
+                entries[key] = entry
+            }
         }
     }
 }
@@ -602,17 +750,81 @@ private extension _BaseMiddleware {
     /// - Parameters:
     ///   - action: The already-mapped action to dispatch.
     ///   - filePosition: The source location attached to the dispatched action.
-    func dispatch(action: any Action, filePosition: FileFunctionLineDescription) {
+    ///   - release: Releases the effect's cancellation registration. The store calls it on its actor once the action is
+    ///     reduced.
+    func dispatch(action: any Action, filePosition: FileFunctionLineDescription, release: (@Sendable () -> Void)? = nil) {
         queue.async { [weak self] in
-            self?.store.dispatch(
-                action,
-                fileName: filePosition.fileName,
-                functionName: filePosition.functionName,
-                lineNumber: filePosition.lineNumber
-            )
-            if let self {
-                TestGroup.instance(for: self.store).leave()
+            guard let self else {
+                return
             }
+
+            if let release {
+                var internalAction = (action as? InternalAction) ?? InternalAction(
+                    action,
+                    fileName: filePosition.fileName,
+                    functionName: filePosition.functionName,
+                    lineNumber: filePosition.lineNumber
+                )
+                internalAction.release = release
+                self.store.dispatch(
+                    internalAction,
+                    fileName: filePosition.fileName,
+                    functionName: filePosition.functionName,
+                    lineNumber: filePosition.lineNumber
+                )
+            } else {
+                self.store.dispatch(
+                    action,
+                    fileName: filePosition.fileName,
+                    functionName: filePosition.functionName,
+                    lineNumber: filePosition.lineNumber
+                )
+            }
+            TestGroup.instance(for: self.store).leave()
+        }
+    }
+
+    /// Makes the release of a concurrency effect's registration: it removes the entry with the token on the
+    /// middleware's queue, and `TestStore.wait()` covers it.
+    func makeRelease(forKey key: AnyHashable, token: UInt64) -> @Sendable () -> Void {
+        makeRelease { box in
+            box.removeEntry(forKey: key, token: token)
+        }
+    }
+
+    /// Makes the release of one value of a Combine effect: it counts the value as reduced on the middleware's queue,
+    /// and `TestStore.wait()` covers it.
+    func makeValueRelease(forKey key: AnyHashable, token: UInt64) -> @Sendable () -> Void {
+        makeRelease { box in
+            box.releaseValue(forKey: key, token: token)
+        }
+    }
+
+    private func makeRelease(_ body: @escaping @Sendable (CancellationsBox) -> Void) -> @Sendable () -> Void {
+        { [weak self] in
+            guard let self else {
+                return
+            }
+
+            let testGroup = TestGroup.instance(for: self.store)
+            testGroup.enter()
+            self.queue.async {
+                self.cancellationsBox.withLockUnchecked { box in
+                    body(box)
+                }
+                testGroup.leave()
+            }
+        }
+    }
+
+    /// Attaches the task or subscription to the entry with the token, or cancels it at once if the entry was cancelled
+    /// (or has finished) while the effect was being set up.
+    func attach(_ cancellable: CancellableTask, forKey key: AnyHashable, token: UInt64) {
+        let isAttached = cancellationsBox.withLockUnchecked { box in
+            box.attach(cancellable, forKey: key, token: token)
+        }
+        if !isAttached {
+            cancellable.cancel()
         }
     }
     
@@ -627,7 +839,8 @@ private extension _BaseMiddleware {
     /// - Reads state and evaluates the original action when `dispatchFilter` is provided.
     /// - Maps accepted outputs and forwards them to the dispatch helper.
     /// - Handles cancellation and dispatches a mapped `Actions.DidCancelEffect` action.
-    /// - Removes the subscription's registration when it completes or is cancelled.
+    /// - Removes the subscription's registration when it is cancelled, or when it has completed and every action it
+    ///   dispatched has been reduced.
     ///
     /// - Parameters:
     ///   - effect: The action-producing publisher to subscribe to. Its failure type must be `Never`.
@@ -641,7 +854,11 @@ private extension _BaseMiddleware {
     ///   - functionName: The calling function recorded with dispatched actions. Defaults to `#function`.
     ///   - lineNumber: The calling line recorded with dispatched actions. Defaults to `#line`.
     ///
-    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription.
+    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
+    ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
+    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
+    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
+    ///   the part with the shortest delay is.
     func execute<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -654,8 +871,12 @@ private extension _BaseMiddleware {
     ) where E: PureEffect, E.Output == any Action, E.Failure == Never {
         let anyId = AnyHashable(cancellation)
         
-        // Prevent running the effect if an effect with the same ID is already in progress
-        guard cancellations[anyId] == nil else {
+        // Prevent running the effect if an effect with the same ID is already in progress, and take the ID in the same
+        // lock section, before the subscription exists.
+        let token = cancellationsBox.withLockUnchecked { box in
+            box.insertEntryIfAbsent(forKey: anyId)
+        }
+        guard let token else {
             return
         }
         
@@ -671,9 +892,10 @@ private extension _BaseMiddleware {
             .subscribe(on: queue)
             .receive(on: queue)
             .handleEvents(receiveCancel: { [weak self] in
-                // Handle cancellation: Remove the task from cancellations and dispatch cancellation action
+                // Handle cancellation: Remove this subscription's entry (an explicit cancel has removed it already) and
+                // dispatch cancellation action
                 self?.cancellationsBox.withLockUnchecked { box in
-                    box.removeCancellation(forKey: anyId)
+                    box.removeEntry(forKey: anyId, token: token)
                 }
                 self?.dispatch(action: mapAction(Actions.DidCancelEffect(by: cancellation)), filePosition: filePosition)
             })
@@ -689,15 +911,17 @@ private extension _BaseMiddleware {
                 
                 return Publishers.IsolatedState(from: self.store)
                     .filter { [weak self] state in
-                        self?.cancellations[anyId] != nil && dispatchFilter(state, action)
+                        self?.cancellationsBox.withLockUnchecked { box in
+                            box.containsEntry(forKey: anyId, token: token)
+                        } == true && dispatchFilter(state, action)
                     }
                     .map { _ in action }
                     .eraseToAnyPublisher()
             }
             .sink(receiveCompletion: { [weak self] _ in
-                // Handle completion: Remove the task from cancellations
+                // Handle completion: the entry goes once every dispatched value is reduced
                 self?.cancellationsBox.withLockUnchecked { box in
-                    box.removeCancellation(forKey: anyId)
+                    box.complete(forKey: anyId, token: token)
                 }
                 
                 if case .onDispatchAction = waitBehavior {
@@ -705,18 +929,23 @@ private extension _BaseMiddleware {
                 }
                 
             }, receiveValue: { [weak self] action in
-                // Dispatch the mapped action if the effect is still active
-                if self?.cancellations[anyId] != nil {
+                // Dispatch the mapped action if the effect is still active; the value keeps the entry until it is reduced
+                let isActive = self?.cancellationsBox.withLockUnchecked { box in
+                    box.retainValue(forKey: anyId, token: token)
+                } == true
+                if let self, isActive {
                     if case .onDispatchAction = waitBehavior {
                         testGroup.enter()
                     }
-                    self?.dispatch(action: mapAction(action), filePosition: filePosition)
+                    self.dispatch(
+                        action: mapAction(action),
+                        filePosition: filePosition,
+                        release: self.makeValueRelease(forKey: anyId, token: token)
+                    )
                 } else if case .onStart = waitBehavior {
                     testGroup.leave()
                 }
             })
-        cancellationsBox.withLockUnchecked { box in
-            box.set(cancellable: cancellable, forKey: anyId)
-        }
+        attach(cancellable, forKey: anyId, token: token)
     }
 }
