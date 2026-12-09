@@ -758,9 +758,7 @@ private extension _BaseMiddleware {
                 return
             }
 
-            // Every store of the library is an `InternalStore` (`TestStore` and `EnvironmentStore` wrap one), so the
-            // `else` branch is only a guard: without the store's release the id is freed right after dispatch, not never.
-            if let release, self.store is InternalStore<State> {
+            if let release {
                 var internalAction = (action as? InternalAction) ?? InternalAction(
                     action,
                     fileName: filePosition.fileName,
@@ -781,7 +779,6 @@ private extension _BaseMiddleware {
                     functionName: filePosition.functionName,
                     lineNumber: filePosition.lineNumber
                 )
-                release?()
             }
             TestGroup.instance(for: self.store).leave()
         }
