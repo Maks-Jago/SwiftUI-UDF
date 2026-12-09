@@ -751,15 +751,15 @@ private extension _BaseMiddleware {
     ///   - action: The already-mapped action to dispatch.
     ///   - filePosition: The source location attached to the dispatched action.
     ///   - release: Releases the effect's cancellation registration. The store calls it on its actor once the action is
-    ///     reduced; a store that is not the library's own store gets the action plain, and the release runs at once.
+    ///     reduced.
     func dispatch(action: any Action, filePosition: FileFunctionLineDescription, release: (@Sendable () -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self else {
                 return
             }
 
-            // The check keys on the concrete `InternalStore`: a store that wraps it must forward the release, or the
-            // release falls back to running right after dispatch, the timing before the result is reduced.
+            // Every store of the library is an `InternalStore` (`TestStore` and `EnvironmentStore` wrap one), so the
+            // `else` branch is only a guard: without the store's release the id is freed right after dispatch, not never.
             if let release, self.store is InternalStore<State> {
                 var internalAction = (action as? InternalAction) ?? InternalAction(
                     action,
