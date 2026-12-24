@@ -56,19 +56,9 @@ extension InternalAction: CustomDebugStringConvertible {
 
 // MARK: - ActionGroup
 extension InternalAction {
-    func unwrapActions(
-        unwrapBindable: Bool = true,
-        isIncluded: ((_ action: InternalAction) -> Bool) = { _ in true }
-    ) -> [InternalAction] {
+    func unwrapActions(unwrapBindable: Bool = true, isIncluded: ((_ action: InternalAction) -> Bool) = { _ in true }) -> [InternalAction] {
         var result: [InternalAction] = []
         var stack = [self]
-
-        // Excluded actions must not take part in the deduplication,
-        // otherwise a delayed action hides an equal immediate one.
-        func appendIfNeeded(_ action: InternalAction) {
-            guard isIncluded(action), !result.contains(where: { areEqual($0.value, action.value) }) else { return }
-            result.append(action)
-        }
 
         while !stack.isEmpty {
             let current = stack.removeLast()
@@ -76,12 +66,14 @@ extension InternalAction {
             switch current.value {
             case let bindableAction as any _AnyBindableAction:
                 // Add the bindable action
-                appendIfNeeded(current)
+                if isIncluded(current), !result.contains(where: { areEqual($0.value, current.value) }) {
+                    result.append(current)
+                }
 
                 guard unwrapBindable else { continue }
 
-                // Create the unwrapped action and add it to the stack, it can be bindable as well
-                stack.append(InternalAction(
+                // Create and add the unwrapped action
+                let unwrapped = InternalAction(
                     bindableAction.value,
                     animation: current.animation,
                     silent: current.silent,
@@ -89,7 +81,9 @@ extension InternalAction {
                     fileName: current.fileName,
                     functionName: current.functionName,
                     lineNumber: current.lineNumber
-                ))
+                )
+
+                stack.append(unwrapped)
 
             case let actionGroup as ActionGroup:
                 // Add all actions from the group to the stack, a binded group keeps the delay on its wrapper
@@ -100,7 +94,9 @@ extension InternalAction {
                 })
 
             default:
-                appendIfNeeded(current)
+                if isIncluded(current), !result.contains(where: { areEqual($0.value, current.value) }) {
+                    result.append(current)
+                }
             }
         }
 
@@ -108,8 +104,7 @@ extension InternalAction {
     }
 
     func findDelayedActions() -> [InternalAction] {
-        // Each delayed action is dispatched on its own and unwrapped again when it is reduced,
-        // so a bindable action must stay wrapped here, otherwise its value is reduced twice.
+        // A bindable action is unwrapped when it is reduced, returning its inner action here would reduce it twice
         self.unwrapActions(unwrapBindable: false, isIncluded: { $0.delay != nil })
     }
 }
