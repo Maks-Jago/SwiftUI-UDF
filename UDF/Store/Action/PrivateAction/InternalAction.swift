@@ -56,7 +56,13 @@ extension InternalAction: CustomDebugStringConvertible {
 
 // MARK: - ActionGroup
 extension InternalAction {
-    func unwrapActions(isIncluded: ((_ action: InternalAction) -> Bool) = { _ in true }) -> [InternalAction] {
+    /// Flattens action groups into the list of actions to process, without duplicates.
+    ///
+    /// - Parameters:
+    ///   - unwrapBindable: Whether the inner action of a bindable action is added to the list too.
+    ///   - isIncluded: Tells which actions to keep.
+    /// - Returns: The flattened actions.
+    func unwrapActions(unwrapBindable: Bool = true, isIncluded: ((_ action: InternalAction) -> Bool) = { _ in true }) -> [InternalAction] {
         var result: [InternalAction] = []
         var stack = [self]
 
@@ -66,39 +72,41 @@ extension InternalAction {
             switch current.value {
             case let bindableAction as any _AnyBindableAction:
                 // Add the bindable action
-                if !result.contains(where: { areEqual($0.value, current.value) }) {
+                if isIncluded(current), !result.contains(where: { areEqual($0.value, current.value) }) {
                     result.append(current)
                 }
+
+                guard unwrapBindable else { continue }
 
                 // Create and add the unwrapped action
                 let unwrapped = InternalAction(
                     bindableAction.value,
                     animation: current.animation,
                     silent: current.silent,
+                    delay: current.delay,
                     fileName: current.fileName,
                     functionName: current.functionName,
                     lineNumber: current.lineNumber
                 )
 
-                if !result.contains(where: { areEqual($0.value, unwrapped.value) }) {
-                    result.append(unwrapped)
-                }
+                stack.append(unwrapped)
 
             case let actionGroup as ActionGroup:
                 // Add all actions from the group to the stack
                 stack.append(contentsOf: actionGroup._actions)
 
             default:
-                if !result.contains(where: { areEqual($0.value, current.value) }) {
+                if isIncluded(current), !result.contains(where: { areEqual($0.value, current.value) }) {
                     result.append(current)
                 }
             }
         }
 
-        return result.filter(isIncluded)
+        return result
     }
 
     func findDelayedActions() -> [InternalAction] {
-        self.unwrapActions().filter { $0.delay != nil }
+        // A bindable action is unwrapped when it is reduced, returning its inner action here would reduce it twice
+        self.unwrapActions(unwrapBindable: false, isIncluded: { $0.delay != nil })
     }
 }
