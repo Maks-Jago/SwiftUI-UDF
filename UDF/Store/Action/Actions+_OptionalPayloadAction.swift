@@ -9,14 +9,6 @@
 //
 //===----------------------------------------------------------------------===//
 
-extension _OptionalPayloadAction {
-    var hasOptionalPayload: Bool { true }
-}
-
-extension Optional: _OptionalPayload where Wrapped: Equatable {
-    var optionalPayload: Wrapped? { self }
-}
-
 extension Actions.DidLoadItem: _OptionalPayloadAction where M: _OptionalPayload {
     func unwrapPayload() -> (any Action)? {
         item.optionalPayload.map { item in
