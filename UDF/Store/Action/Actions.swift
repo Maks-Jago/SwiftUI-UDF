@@ -460,6 +460,9 @@ public extension Actions {
 // MARK: - Items
 public extension Actions {
     /// `DidLoadItem` is an action that represents a single item being loaded.
+    ///
+    /// - Note: The store unwraps an `Optional` item on dispatch and does not dispatch a `nil` item.
+    ///   A direct `reduce(_:)` call on a reducer does not do this.
     struct DidLoadItem<M: Equatable & Sendable>: Action {
         /// The item that was loaded.
         public var item: M
@@ -486,6 +489,9 @@ public extension Actions {
     }
 
     /// `DidLoadItems` is an action that represents multiple items being loaded.
+    ///
+    /// - Note: The store removes `nil` items on dispatch.
+    ///   A direct `reduce(_:)` call on a reducer does not do this.
     struct DidLoadItems<M: Equatable & Sendable>: Action, CustomStringConvertible {
         /// The list of items that were loaded.
         public var items: [M]
@@ -519,6 +525,9 @@ public extension Actions {
     }
 
     /// `DidUpdateItem` is an action that represents an item being updated.
+    ///
+    /// - Note: The store unwraps an `Optional` item on dispatch and does not dispatch a `nil` item.
+    ///   A direct `reduce(_:)` call on a reducer does not do this.
     struct DidUpdateItem<M: Equatable & Sendable>: Action {
         /// The item that was updated.
         public var item: M
@@ -545,6 +554,9 @@ public extension Actions {
     }
 
     /// `DeleteItem` is an action that represents an item being deleted.
+    ///
+    /// - Note: The store unwraps an `Optional` item on dispatch and does not dispatch a `nil` item.
+    ///   A direct `reduce(_:)` call on a reducer does not do this.
     struct DeleteItem<M: Equatable & Sendable>: Action {
         /// The item that was deleted.
         public var item: M
@@ -574,6 +586,9 @@ public extension Actions {
 // MARK: - Nested Items
 public extension Actions {
     /// `DidLoadNestedItem` is an action that represents a nested item being loaded.
+    ///
+    /// - Note: The store unwraps an `Optional` item on dispatch and does not dispatch a `nil` item.
+    ///   A direct `reduce(_:)` call on a reducer does not do this.
     struct DidLoadNestedItem<ParentId: Hashable & Sendable, Nested: Equatable & Sendable>: Action {
         /// The nested item that was loaded.
         public var item: Nested
@@ -608,6 +623,9 @@ public extension Actions {
     }
 
     /// `DidLoadNestedItems` is an action that represents multiple nested items being loaded.
+    ///
+    /// - Note: The store removes `nil` items on dispatch.
+    ///   A direct `reduce(_:)` call on a reducer does not do this.
     struct DidLoadNestedItems<ParentId: Hashable & Sendable, Nested: Equatable & Sendable>: Action, CustomStringConvertible {
         /// The nested items that were loaded.
         public var items: [Nested]
@@ -658,6 +676,9 @@ public extension Actions {
     }
 
     /// `DidLoadNestedByParents` is an action representing the loading of nested items grouped by their parent identifiers.
+    ///
+    /// - Note: The store removes `nil` items on dispatch.
+    ///   A direct `reduce(_:)` call on a reducer does not do this.
     struct DidLoadNestedByParents<ParentId: Hashable & Sendable, Nested: Equatable & Sendable>: Action, CustomStringConvertible {
         /// A dictionary mapping parent identifiers to their corresponding nested items.
         public var dictionary: [ParentId: [Nested]]
@@ -702,6 +723,9 @@ public extension Actions {
     }
 
     /// `DidUpdateNestedItem` is an action representing the update of a nested item for a specific parent identifier.
+    ///
+    /// - Note: The store unwraps an `Optional` item on dispatch and does not dispatch a `nil` item.
+    ///   A direct `reduce(_:)` call on a reducer does not do this.
     struct DidUpdateNestedItem<ParentId: Hashable & Sendable, Nested: Equatable & Sendable>: Action {
         /// The nested item that was updated.
         public var item: Nested
@@ -736,6 +760,9 @@ public extension Actions {
     }
 
     /// `DeleteNestedItem` is an action representing the deletion of a nested item for a specific parent identifier.
+    ///
+    /// - Note: The store unwraps an `Optional` item on dispatch and does not dispatch a `nil` item.
+    ///   A direct `reduce(_:)` call on a reducer does not do this.
     struct DeleteNestedItem<ParentId: Hashable & Sendable, Nested: Equatable & Sendable>: Action {
         /// The nested item that is to be deleted.
         public var item: Nested
