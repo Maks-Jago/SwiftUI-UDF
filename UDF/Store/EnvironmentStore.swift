@@ -154,15 +154,9 @@ public final class EnvironmentStore<State: AppReducer>: @unchecked Sendable {
                 }
 
                 self.state = newState
-                let coordinator = subscribersCoordinator
-                
-                Task(priority: .high) {
-                    let subscribers = await coordinator.allSubscibers()
-                    await MainActor.run {
-                        for subscriber in subscribers {
-                            subscriber(oldState, newState, animation)
-                        }
-                    }
+                // Called in the same turn: a task per change could deliver two changes in the wrong order.
+                for subscriber in subscribersCoordinator.allSubscibers() {
+                    subscriber(oldState, newState, animation)
                 }
             }
     }
@@ -175,25 +169,14 @@ extension EnvironmentStore {
     /// - Parameter statePublisher: A closure that will be called when the state changes.
     /// - Returns: A unique key associated with the subscriber.
     func add(statePublisher: @escaping StateSubscriber<State>) -> String {
-        let key = UUID().uuidString
-        let coordinator = subscribersCoordinator
-        
-        Task(priority: .high) {
-            await coordinator.add(subscriber: statePublisher, for: key)
-        }
-
-        return key
+        subscribersCoordinator.add(subscriber: statePublisher)
     }
 
     /// Removes a state subscriber using its unique key.
     ///
     /// - Parameter key: The unique key of the subscriber to remove.
     func removeSubscriber(forKey key: String) {
-        let coordinator = subscribersCoordinator
-        
-        Task(priority: .high) {
-            await coordinator.removeSubscriber(forKey: key)
-        }
+        subscribersCoordinator.removeSubscriber(forKey: key)
     }
 }
 

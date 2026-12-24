@@ -10,6 +10,7 @@
 //===----------------------------------------------------------------------===//
 
 import Foundation
+import os
 import SwiftUI
 
 /// A type alias representing a subscriber that listens to state changes in the `AppReducer`.
@@ -23,10 +24,13 @@ typealias StateSubscriber<State: AppReducer> = @Sendable (
     _ animation: Animation?
 ) -> Void
 
-/// An actor responsible for coordinating subscribers that respond to state changes.
-actor SubscribersCoordinator<T> {
+/// Coordinates subscribers that respond to state changes.
+///
+/// Registration is synchronous: a container reads the state and subscribes in one turn of the main thread, so no change
+/// can come between the two.
+final class SubscribersCoordinator<T>: Sendable {
     /// A dictionary of subscribers, stored by unique keys.
-    private var subscribers: [String: T] = [:]
+    private let subscribers = OSAllocatedUnfairLock<[String: T]>(uncheckedState: [:])
 
     /// Adds a subscriber to the coordinator.
     ///
@@ -36,7 +40,7 @@ actor SubscribersCoordinator<T> {
     /// - Returns: The key associated with the added subscriber.
     @discardableResult
     func add(subscriber: T, for key: String = UUID().uuidString) -> String {
-        subscribers[key] = subscriber
+        subscribers.withLockUnchecked { $0[key] = subscriber }
         return key
     }
 
@@ -44,13 +48,14 @@ actor SubscribersCoordinator<T> {
     ///
     /// - Parameter key: The key identifying the subscriber to be removed.
     func removeSubscriber(forKey key: String) {
-        subscribers.removeValue(forKey: key)
+        // The subscriber is released outside the lock: its deinit may remove another subscriber.
+        _ = subscribers.withLockUnchecked { $0.removeValue(forKey: key) }
     }
 
     /// Retrieves all the subscribers currently stored in the coordinator.
     ///
     /// - Returns: A collection of all subscribers.
     func allSubscibers() -> [Dictionary<String, T>.Value] {
-        Array(subscribers.values)
+        subscribers.withLockUnchecked { Array($0.values) }
     }
 }
