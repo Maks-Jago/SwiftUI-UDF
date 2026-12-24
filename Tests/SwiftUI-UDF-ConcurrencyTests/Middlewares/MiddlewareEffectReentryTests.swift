@@ -17,7 +17,8 @@ import os
 /// `pollingEffectRunsOncePerTick`, `combinePollingEffectRunsOncePerTick`, `restartAfterCompletionRunsEffectAgain`,
 /// `immediateEffectDoesNotLeaveStaleCancellation`, `runStreamKeepsIdUntilCompletedAndReduced`,
 /// `resultWithImmediatePartReleasesWithIt`, `delayedOnlyResultReleasesWithFirstReducedPart`,
-/// `equalDelaysReleaseIdWithFirstReducedPart`, `equalDelaysOfOneValueKeepIdForNextValue`) pin the behaviour around it.
+/// `equalDelaysReleaseIdWithFirstReducedPart`, `equalDelaysOfOneValueKeepIdForNextValue`, `emptyResultReleasesId`,
+/// `animatedPollingEffectRunsOncePerTick`, `combineAnimatedPollingEffectRunsOncePerTick`) pin the behaviour around it.
 @Suite struct MiddlewareEffectReentryTests {
     // MARK: - Re-entry before the result is reduced
 
@@ -339,6 +340,60 @@ import os
         success = await waitForCondition { middleware.cancellations.isEmpty }
         #expect(success, "The id should be released once the second value is reduced")
     }
+
+    /// The store reduces nothing for an empty group, so the id must be freed without a reduce.
+    @Test("An effect whose result is an empty group frees the id", arguments: EffectKind.allCases)
+    func emptyResultReleasesId(kind: EffectKind) async throws {
+        let probe = EffectProbe()
+        let store = await TestStore(initial: AppState())
+        let subscribed = OSAllocatedUnfairLock<EmptyResultMiddleware?>(initialState: nil)
+        await store.subscribe(buildMiddlewares: { store in
+            let middleware = EmptyResultMiddleware(store: store, environment: probe)
+            subscribed.withLock { $0 = middleware }
+            return [middleware]
+        })
+        let middleware = try #require(subscribed.withLock { $0 })
+
+        await store.dispatch(Actions.StartEmptyResult(kind: kind))
+        await store.wait()
+        #expect(probe.effectStarts == 1, "The first start must run the effect")
+        #expect(middleware.cancellations.isEmpty, "The id must be free after an empty result")
+
+        await store.dispatch(Actions.StartEmptyResult(kind: kind))
+        await store.wait()
+        #expect(probe.effectStarts == 2, "The second start must run the effect again")
+        #expect(middleware.cancellations.isEmpty, "The id must be free after the second empty result")
+    }
+
+    @Test("A polling flow with an animated tick runs the effect once per tick")
+    func animatedPollingEffectRunsOncePerTick() async {
+        let probe = EffectProbe()
+        let store = await TestStore(initial: AppState())
+        await store.subscribe(AnimatedPollingMiddleware.self, environment: probe)
+
+        await store.dispatch(Actions.StartPolling())
+        let success = await waitForCondition { await store.state.polling == .done }
+        await store.wait()
+
+        #expect(success, "Polling should finish after three ticks")
+        #expect(await store.state.runs.pollingTicks == 3, "The store must reduce exactly three ticks")
+        #expect(probe.effectStarts == 3, "The polling effect must run exactly three times")
+    }
+
+    @Test("A Combine polling flow with an animated tick runs the effect once per tick")
+    func combineAnimatedPollingEffectRunsOncePerTick() async {
+        let probe = EffectProbe()
+        let store = await TestStore(initial: AppState())
+        await store.subscribe(CombineAnimatedPollingMiddleware.self, environment: probe)
+
+        await store.dispatch(Actions.StartPolling())
+        let success = await waitForCondition { await store.state.polling == .done }
+        await store.wait()
+
+        #expect(success, "Polling should finish after three ticks")
+        #expect(await store.state.runs.pollingTicks == 3, "The store must reduce exactly three ticks")
+        #expect(probe.effectStarts == 3, "The polling effect must run exactly three times")
+    }
 }
 
 // MARK: - State
@@ -493,7 +548,7 @@ extension MiddlewareEffectReentryTests {
     }
 
     enum Cancellation: Hashable, Sendable {
-        case flowA, flowB, polling, search, gated, stream, delayedResult, equalDelays
+        case flowA, flowB, polling, search, gated, stream, delayedResult, equalDelays, emptyResult
     }
 
     enum EffectKind: CaseIterable, Sendable {
@@ -526,6 +581,7 @@ private extension Actions {
     struct StartEqualDelays: Action { let kind: MiddlewareEffectReentryTests.EffectKind }
     /// The index tells the parts of a round apart: a group drops equal actions.
     struct EqualDelayPart: Action { let round: Int, index: Int }
+    struct StartEmptyResult: Action { let kind: MiddlewareEffectReentryTests.EffectKind }
 }
 
 // MARK: - Middlewares
@@ -810,6 +866,73 @@ private extension MiddlewareEffectReentryTests {
         }
     }
 
+    /// Starts effects whose result is an empty group.
+    final class EmptyResultMiddleware: Middleware<AppState>, @unchecked Sendable {
+        var environment: EffectProbe!
+
+        static func buildLiveEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+        static func buildTestEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+
+        func reduce(_ action: some Action, for state: AppState) {
+            guard let action = action as? Actions.StartEmptyResult else {
+                return
+            }
+
+            let id = Cancellation.emptyResult
+            switch action.kind {
+            case .concurrency:
+                execute(flowId: AnyHashable(id), cancellation: id) { [environment] _ in
+                    environment!.recordEffectStart()
+                    return ActionGroup()
+                }
+
+            case .combine:
+                execute(environment.recordingStart(of: Effect(action: ActionGroup())), cancellation: id)
+            }
+        }
+    }
+
+    /// Polls like `PollingMiddleware`, but the tick is animated: the store then calls `observe(state:)` twice for one
+    /// reduction, before and after it releases the cancellation id.
+    final class AnimatedPollingMiddleware: Middleware<AppState>, @unchecked Sendable {
+        var environment: EffectProbe!
+
+        static func buildLiveEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+        static func buildTestEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+
+        func scope(for state: AppState) -> Scope {
+            state.polling
+        }
+
+        func observe(state: AppState) {
+            if case .loading = state.polling {
+                execute(flowId: PollingFlow.id, cancellation: Cancellation.polling) { [environment] _ in
+                    environment!.recordEffectStart()
+                    await Task.yield()
+                    return Actions.PollingTick().with(animation: .default)
+                }
+            }
+        }
+    }
+
+    final class CombineAnimatedPollingMiddleware: Middleware<AppState>, @unchecked Sendable {
+        var environment: EffectProbe!
+
+        static func buildLiveEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+        static func buildTestEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+
+        func scope(for state: AppState) -> Scope {
+            state.polling
+        }
+
+        func observe(state: AppState) {
+            if case .loading = state.polling {
+                let tick = Effect(action: Actions.PollingTick().with(animation: .default))
+                execute(environment.recordingStart(of: tick), cancellation: Cancellation.polling)
+            }
+        }
+    }
+
     final class ImmediateFlowMiddleware: Middleware<AppState>, @unchecked Sendable {
         var environment: Void!
 
@@ -839,7 +962,6 @@ extension MiddlewareEffectReentryTests {
             var effectStarts = 0
             var cancelCalls = 0
             var runRequests = 0
-            var pings = 0
             var idChecks: [IdCheck: Bool] = [:]
             var openGates: Set<Int> = []
             var gateWaiters: [Int: [CheckedContinuation<Void, Never>]] = [:]
@@ -850,7 +972,6 @@ extension MiddlewareEffectReentryTests {
         var effectStarts: Int { records.withLock { $0.effectStarts } }
         var cancelCalls: Int { records.withLock { $0.cancelCalls } }
         var runRequests: Int { records.withLock { $0.runRequests } }
-        var pings: Int { records.withLock { $0.pings } }
 
         /// Records an effect start and returns its number, counted from 1.
         @discardableResult
@@ -870,7 +991,6 @@ extension MiddlewareEffectReentryTests {
 
         func recordCancel() { records.withLock { $0.cancelCalls += 1 } }
         func recordRunRequest() { records.withLock { $0.runRequests += 1 } }
-        func recordPing() { records.withLock { $0.pings += 1 } }
 
         /// Where a middleware read whether the cancellation id was taken.
         enum IdCheck: Hashable, Sendable {

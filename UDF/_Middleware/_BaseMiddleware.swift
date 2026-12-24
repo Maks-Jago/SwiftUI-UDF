@@ -70,9 +70,16 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
 
     /// The tasks and subscriptions of the registered effects, by cancellation identifier.
     ///
-    /// An effect is registered from the moment `execute` or `run` accepts it until its registration is released (see
-    /// those methods), so the dictionary also lists an effect that has finished while the store has not yet reduced its
-    /// result. It omits an effect that `execute` or `run` is still setting up and that has no task or subscription yet.
+    /// An active effect prevents a second effect with the same cancellation identifier. An effect is active from the
+    /// moment `execute` or `run` accepts it until it is cancelled with `cancel(by:)` or has finished:
+    /// - a task, once the store has reduced the action it dispatches;
+    /// - a subscription, once it has completed and the store has reduced every action it dispatched.
+    ///
+    /// An action with an immediate part and delayed parts counts as reduced once its immediate part is; an action made
+    /// only of delayed parts, once the first of them is. This assumes a serial `queue` (see ``queue``).
+    ///
+    /// So the dictionary also lists an effect that has finished while the store has not yet reduced its result. It
+    /// omits an effect that `execute` or `run` is still setting up and that has no task or subscription yet.
     public var cancellations: [AnyHashable: CancellableTask] {
         cancellationsBox.withLockUnchecked { box in
             box.cancellations
@@ -153,11 +160,8 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///
     /// - Note: This method uses Combine's `sink` and `handleEvents` to manage the effect's lifecycle, including cancellation and
     /// completion.
-    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
-    ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
-    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
-    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
-    ///   the first of them is.
+    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription; see
+    ///   ``cancellations`` for how long it stays active.
     open func execute<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -222,11 +226,8 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///
     /// - Note: This method uses Combine's `sink` and `handleEvents` to manage the effect's lifecycle, including cancellation and
     /// completion.
-    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
-    ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
-    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
-    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
-    ///   the first of them is.
+    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription; see
+    ///   ``cancellations`` for how long it stays active.
     open func execute(
         _ effect: some PureEffect & ErasableToEffect,
         cancellation: some Hashable,
@@ -292,11 +293,8 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///
     /// - Note: A trailing closure with `(state, action)` parameters supplies `dispatchFilter`. When supplying both closures,
     ///   use the explicit `mapAction:` and `dispatchFilter:` argument labels.
-    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
-    ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
-    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
-    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
-    ///   the first of them is.
+    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription; see
+    ///   ``cancellations`` for how long it stays active.
     open func run<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -363,11 +361,8 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   - lineNumber: The calling line recorded with dispatched actions. Defaults to `#line`.
     ///
     /// - Note: A trailing closure receiving one action supplies `mapAction` and must return the action to dispatch.
-    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
-    ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
-    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
-    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
-    ///   the first of them is.
+    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription; see
+    ///   ``cancellations`` for how long it stays active.
     open func run<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -437,10 +432,8 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   - task: The asynchronous closure that receives the flow identifier and returns an action.
     ///
     /// - Note: This method makes use of the `execute` method that handles `ConcurrencyBlockEffect` objects.
-    /// - Important: An active task with the same cancellation identifier prevents a second task. A task stays active until
-    ///   the store has reduced the action it dispatches, or until it is cancelled with `cancel(by:)`. This assumes a
-    ///   serial `queue` (see ``queue``). An action with an immediate part and delayed parts counts as reduced once its
-    ///   immediate part is; an action made only of delayed parts, once the first of them is.
+    /// - Important: An active task with the same cancellation identifier prevents a second task; see ``cancellations``
+    ///   for how long it stays active.
     open func execute(
         flowId: AnyHashable,
         cancellation: some Hashable & Sendable,
@@ -490,10 +483,8 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   - functionName: The calling function recorded with dispatched actions. Defaults to `#function`.
     ///   - lineNumber: The calling line recorded with dispatched actions. Defaults to `#line`.
     ///
-    /// - Important: An active task with the same cancellation identifier prevents a second task. A task stays active until
-    ///   the store has reduced the action it dispatches, or until it is cancelled with `cancel(by:)`. This assumes a
-    ///   serial `queue` (see ``queue``). An action with an immediate part and delayed parts counts as reduced once its
-    ///   immediate part is; an action made only of delayed parts, once the first of them is.
+    /// - Important: An active task with the same cancellation identifier prevents a second task; see ``cancellations``
+    ///   for how long it stays active.
     open func execute(
         effect: some ConcurrencyEffect,
         flowId: AnyHashable,
@@ -760,28 +751,19 @@ private extension _BaseMiddleware {
                 return
             }
 
-            if let release {
-                var internalAction = (action as? InternalAction) ?? InternalAction(
-                    action,
-                    fileName: filePosition.fileName,
-                    functionName: filePosition.functionName,
-                    lineNumber: filePosition.lineNumber
-                )
-                internalAction.release = release
-                self.store.dispatch(
-                    internalAction,
-                    fileName: filePosition.fileName,
-                    functionName: filePosition.functionName,
-                    lineNumber: filePosition.lineNumber
-                )
-            } else {
-                self.store.dispatch(
-                    action,
-                    fileName: filePosition.fileName,
-                    functionName: filePosition.functionName,
-                    lineNumber: filePosition.lineNumber
-                )
-            }
+            var internalAction = InternalAction(
+                action,
+                fileName: filePosition.fileName,
+                functionName: filePosition.functionName,
+                lineNumber: filePosition.lineNumber
+            )
+            internalAction.release = release
+            self.store.dispatch(
+                internalAction,
+                fileName: filePosition.fileName,
+                functionName: filePosition.functionName,
+                lineNumber: filePosition.lineNumber
+            )
             TestGroup.instance(for: self.store).leave()
         }
     }
@@ -856,11 +838,8 @@ private extension _BaseMiddleware {
     ///   - functionName: The calling function recorded with dispatched actions. Defaults to `#function`.
     ///   - lineNumber: The calling line recorded with dispatched actions. Defaults to `#line`.
     ///
-    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription. A
-    ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
-    ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
-    ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
-    ///   the first of them is.
+    /// - Important: An active subscription with the same cancellation identifier prevents a second subscription; see
+    ///   ``cancellations`` for how long it stays active.
     func execute<E>(
         _ effect: E,
         cancellation: some Hashable,
