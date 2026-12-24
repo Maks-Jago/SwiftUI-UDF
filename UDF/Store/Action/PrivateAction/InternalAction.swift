@@ -61,7 +61,7 @@ extension InternalAction {
         var stack = [self]
 
         while !stack.isEmpty {
-            let current = stack.removeLast()
+            guard let current = stack.removeLast().unwrapOptionalPayload() else { continue }
 
             switch current.value {
             case let bindableAction as any _AnyBindableAction:
@@ -100,5 +100,30 @@ extension InternalAction {
 
     func findDelayedActions() -> [InternalAction] {
         self.unwrapActions().filter { $0.delay != nil }
+    }
+}
+
+// MARK: - Optional payload
+extension InternalAction {
+    /// Replaces an action that has an `Optional` payload with its plain version, see `_OptionalPayloadAction`.
+    /// - Returns: `nil` when there is no item to deliver.
+    func unwrapOptionalPayload() -> InternalAction? {
+        guard let action = value as? any _OptionalPayloadAction, action.hasOptionalPayload else {
+            return self
+        }
+
+        // The payload can be a nested Optional, so the new action is checked too
+        return action.unwrapPayload().flatMap {
+            InternalAction(
+                $0,
+                animation: animation,
+                silent: silent,
+                delay: delay,
+                fileName: fileName,
+                functionName: functionName,
+                lineNumber: lineNumber
+            )
+            .unwrapOptionalPayload()
+        }
     }
 }
