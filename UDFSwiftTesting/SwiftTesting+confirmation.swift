@@ -96,6 +96,10 @@ public func waitForCondition(
 /// This function must be called from the MainActor context and the condition
 /// is evaluated on the MainActor.
 ///
+/// A test that renders a window can hold the main thread for seconds, and the condition cannot be checked meanwhile. Such
+/// time does not count: a pause between two checks adds at most 0.1 seconds to the time waited, so a wait of 5 seconds
+/// ends after at least 50 checks.
+///
 /// - Parameters:
 ///   - timeout: Maximum time to wait (defaults to 5 seconds).
 ///   - condition: The condition to check repeatedly.
@@ -106,15 +110,19 @@ public func waitForMainActorCondition(
     timeout: TimeInterval = 5,
     condition: @escaping () -> Bool
 ) async -> Bool {
-    let startTime = CFAbsoluteTimeGetCurrent()
+    var waited: TimeInterval = 0
+    var lastCheck = CFAbsoluteTimeGetCurrent()
 
     while !condition() {
-        let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-        if elapsed >= timeout {
+        if waited >= timeout {
             return false
         }
 
         try? await Task.sleep(nanoseconds: 10_000_000)
+
+        let now = CFAbsoluteTimeGetCurrent()
+        waited += min(now - lastCheck, 0.1)
+        lastCheck = now
     }
 
     return true
