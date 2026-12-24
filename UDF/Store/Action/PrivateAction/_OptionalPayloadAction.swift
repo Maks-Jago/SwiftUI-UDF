@@ -33,6 +33,7 @@ extension _OptionalPayloadAction {
 protocol _OptionalPayload {
     associatedtype Wrapped: Equatable & Sendable
 
+    /// The wrapped value, or `nil` when there is none.
     var optionalPayload: Wrapped? { get }
 }
 
