@@ -1,9 +1,9 @@
+import Foundation
+import os
+import SwiftUI
+import Testing
 @testable import UDF
 import UDFSwiftTesting
-import Testing
-import Foundation
-import SwiftUI
-import os
 
 @Suite(.serialized, .timeLimit(.minutes(1))) struct DelayedActionTests {
     private struct TestStoreLogger: ActionLogger {
@@ -42,6 +42,46 @@ import os
     struct DataForm: UDF.Form {
         var title: String = ""
         var count: Int = 0
+    }
+
+    struct BindedAppState: AppReducer {
+        var dataForm = DataForm()
+
+        @BindableReducer(DataForm.self, bindedTo: DataContainer.self)
+        var bindedForm
+    }
+
+    struct DataContainer: BindableContainer {
+        typealias ContainerComponent = DataComponent
+
+        let id: Int
+
+        func scope(for state: BindedAppState) -> Scope { state.bindedForm[id] }
+        func map(store: EnvironmentStore<BindedAppState>) -> ContainerComponent.Props { .init() }
+    }
+
+    struct DataComponent: Component {
+        struct Props {}
+
+        var props: Props
+        var body: some View { EmptyView() }
+    }
+
+    enum BindedDelayOrder: CaseIterable {
+        case delayThenBinded
+        case bindedThenDelay
+        case delayThenBindedThenSilent
+
+        func dispatch(_ action: some Action, delay: TimeInterval, to store: EnvironmentStore<BindedAppState>) {
+            switch self {
+            case .delayThenBinded:
+                store.dispatch(action.with(delay: delay).binded(to: DataContainer.self, by: 1))
+            case .bindedThenDelay:
+                store.dispatch(action.binded(to: DataContainer.self, by: 1).with(delay: delay))
+            case .delayThenBindedThenSilent:
+                store.dispatch(action.with(delay: delay).binded(to: DataContainer.self, by: 1).silent())
+            }
+        }
     }
 
     @Test func whenActionHasDelay_DataShouldBeUpdatedAfterDelay() async throws {
@@ -409,7 +449,7 @@ import os
         #expect(true)
     }
 
-    @Test func whenBindedGroupHasDelayedAction_OnlyThatActionIsDelayed() async throws {
+    @Test func whenBindedGroupHasDelayedAction_OnlyThatActionIsDelayed() async {
         let store = EnvironmentStore(initial: BindedAppState(), logger: TestStoreLogger())
         store.dispatch(Actions._OnContainerDidLoad(containerType: DataContainer.self, id: 1))
 
@@ -435,7 +475,7 @@ import os
     }
 
     @Test(arguments: BindedDelayOrder.allCases)
-    fileprivate func whenBindedActionHasDelay_ItShouldBeReducedOnceAfterDelay(order: BindedDelayOrder) async throws {
+    func whenBindedActionHasDelay_ItShouldBeReducedOnceAfterDelay(order: BindedDelayOrder) async {
         let logger = ActionCollectorLogger()
         let store = EnvironmentStore(initial: BindedAppState(), logger: logger)
         store.dispatch(Actions._OnContainerDidLoad(containerType: DataContainer.self, id: 1))
@@ -454,48 +494,5 @@ import os
         await sleep(for: 0.3)
         #expect(logger.actions.filter { $0.value is Actions.UpdateFormField<DataForm> }.count == 1)
         #expect(logger.actions.filter { $0.value is Actions._BindableAction<Int> }.count == 1)
-    }
-}
-
-// MARK: - Binded Actions
-private extension DelayedActionTests {
-    struct BindedAppState: AppReducer {
-        var dataForm = DataForm()
-
-        @BindableReducer(DataForm.self, bindedTo: DataContainer.self)
-        var bindedForm
-    }
-
-    struct DataContainer: BindableContainer {
-        typealias ContainerComponent = DataComponent
-
-        let id: Int
-
-        func scope(for state: BindedAppState) -> Scope { state.bindedForm[id] }
-        func map(store: EnvironmentStore<BindedAppState>) -> ContainerComponent.Props { .init() }
-    }
-
-    struct DataComponent: Component {
-        struct Props {}
-
-        var props: Props
-        var body: some View { EmptyView() }
-    }
-
-    enum BindedDelayOrder: CaseIterable {
-        case delayThenBinded
-        case bindedThenDelay
-        case delayThenBindedThenSilent
-
-        func dispatch(_ action: some Action, delay: TimeInterval, to store: EnvironmentStore<BindedAppState>) {
-            switch self {
-            case .delayThenBinded:
-                store.dispatch(action.with(delay: delay).binded(to: DataContainer.self, by: 1))
-            case .bindedThenDelay:
-                store.dispatch(action.binded(to: DataContainer.self, by: 1).with(delay: delay))
-            case .delayThenBindedThenSilent:
-                store.dispatch(action.with(delay: delay).binded(to: DataContainer.self, by: 1).silent())
-            }
-        }
     }
 }
