@@ -15,7 +15,7 @@ actor InternalStore<State: AppReducer>: Store {
     nonisolated let subject = SendableSubject<(State, State, Animation?), Never>()
 
     private(set) var middlewares: OrderedSet<AnyMiddleware> = []
-    private let storeQueue: StoreQueue = .init()
+    nonisolated let storeQueue: StoreQueue = .init()
     private let delayQueue: DelayQueue = .init()
     private let logDistributor: LogDistributor
 
