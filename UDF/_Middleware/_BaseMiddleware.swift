@@ -157,7 +157,7 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
     ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
     ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
-    ///   the part with the shortest delay is.
+    ///   the first of them is.
     open func execute<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -226,7 +226,7 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
     ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
     ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
-    ///   the part with the shortest delay is.
+    ///   the first of them is.
     open func execute(
         _ effect: some PureEffect & ErasableToEffect,
         cancellation: some Hashable,
@@ -296,7 +296,7 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
     ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
     ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
-    ///   the part with the shortest delay is.
+    ///   the first of them is.
     open func run<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -367,7 +367,7 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
     ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
     ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
-    ///   the part with the shortest delay is.
+    ///   the first of them is.
     open func run<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -440,7 +440,7 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     /// - Important: An active task with the same cancellation identifier prevents a second task. A task stays active until
     ///   the store has reduced the action it dispatches, or until it is cancelled with `cancel(by:)`. This assumes a
     ///   serial `queue` (see ``queue``). An action with an immediate part and delayed parts counts as reduced once its
-    ///   immediate part is; an action made only of delayed parts, once the part with the shortest delay is.
+    ///   immediate part is; an action made only of delayed parts, once the first of them is.
     open func execute(
         flowId: AnyHashable,
         cancellation: some Hashable & Sendable,
@@ -493,7 +493,7 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
     /// - Important: An active task with the same cancellation identifier prevents a second task. A task stays active until
     ///   the store has reduced the action it dispatches, or until it is cancelled with `cancel(by:)`. This assumes a
     ///   serial `queue` (see ``queue``). An action with an immediate part and delayed parts counts as reduced once its
-    ///   immediate part is; an action made only of delayed parts, once the part with the shortest delay is.
+    ///   immediate part is; an action made only of delayed parts, once the first of them is.
     open func execute(
         effect: some ConcurrencyEffect,
         flowId: AnyHashable,
@@ -599,8 +599,8 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
             /// The task or subscription; `nil` while `execute` is still creating it.
             var cancellable: CancellableTask?
 
-            /// Combine effects: values dispatched to the store and not yet reduced.
-            var pendingValues = 0
+            /// Combine effects: the ids of the values dispatched to the store and not yet reduced.
+            var pendingValues: Set<UInt64> = []
 
             /// Combine effects: whether the publisher has completed.
             var isCompleted = false
@@ -608,6 +608,7 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
 
         private var entries: [AnyHashable: Entry] = [:]
         private var lastToken: UInt64 = 0
+        private var lastValueId: UInt64 = 0
 
         /// The tasks and subscriptions of the registered effects whose cancellable is already attached.
         var cancellations: [AnyHashable: CancellableTask] {
@@ -675,30 +676,31 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
             }
         }
 
-        /// Counts a value about to be dispatched by the Combine effect with the token.
+        /// Registers a value about to be dispatched by the Combine effect with the token.
         ///
-        /// - Returns: `false` if the entry is gone; the value is then not dispatched.
+        /// - Returns: The id of the value, or `nil` if the entry is gone; the value is then not dispatched.
         ///
         /// - Important: Call this method while holding the middleware's cancellation lock.
-        func retainValue(forKey key: AnyHashable, token: UInt64) -> Bool {
+        func retainValue(forKey key: AnyHashable, token: UInt64) -> UInt64? {
             guard entries[key]?.token == token else {
-                return false
+                return nil
             }
 
-            entries[key]?.pendingValues += 1
-            return true
+            lastValueId &+= 1
+            entries[key]?.pendingValues.insert(lastValueId)
+            return lastValueId
         }
 
-        /// Marks one dispatched value of the Combine effect as reduced; removes the entry when the publisher has
-        /// completed and no value is pending.
+        /// Marks the dispatched value of the Combine effect as reduced; removes the entry when the publisher has
+        /// completed and no value is pending. Releasing the same value again changes nothing.
         ///
         /// - Important: Call this method while holding the middleware's cancellation lock.
-        func releaseValue(forKey key: AnyHashable, token: UInt64) {
+        func releaseValue(_ valueId: UInt64, forKey key: AnyHashable, token: UInt64) {
             guard var entry = entries[key], entry.token == token else {
                 return
             }
 
-            entry.pendingValues = max(0, entry.pendingValues - 1)
+            entry.pendingValues.remove(valueId)
             update(entry, forKey: key)
         }
 
@@ -715,7 +717,7 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
         }
 
         private func update(_ entry: Entry, forKey key: AnyHashable) {
-            if entry.isCompleted, entry.pendingValues == 0 {
+            if entry.isCompleted, entry.pendingValues.isEmpty {
                 entries.removeValue(forKey: key)
             } else {
                 entries[key] = entry
@@ -751,7 +753,7 @@ private extension _BaseMiddleware {
     ///   - action: The already-mapped action to dispatch.
     ///   - filePosition: The source location attached to the dispatched action.
     ///   - release: Releases the effect's cancellation registration. The store calls it on its actor once the action is
-    ///     reduced.
+    ///     reduced, and again for each further part of an action made only of delayed parts, so it must be idempotent.
     func dispatch(action: any Action, filePosition: FileFunctionLineDescription, release: (@Sendable () -> Void)? = nil) {
         queue.async { [weak self] in
             guard let self else {
@@ -792,11 +794,11 @@ private extension _BaseMiddleware {
         }
     }
 
-    /// Makes the release of one value of a Combine effect: it counts the value as reduced on the middleware's queue,
+    /// Makes the release of one value of a Combine effect: it marks the value as reduced on the middleware's queue,
     /// and `TestStore.wait()` covers it.
-    func makeValueRelease(forKey key: AnyHashable, token: UInt64) -> @Sendable () -> Void {
+    func makeValueRelease(_ valueId: UInt64, forKey key: AnyHashable, token: UInt64) -> @Sendable () -> Void {
         makeRelease { box in
-            box.releaseValue(forKey: key, token: token)
+            box.releaseValue(valueId, forKey: key, token: token)
         }
     }
 
@@ -858,7 +860,7 @@ private extension _BaseMiddleware {
     ///   subscription stays active until it has completed and the store has reduced every action it dispatched, or until
     ///   it is cancelled with `cancel(by:)`. This assumes a serial `queue` (see ``queue``). An action with an immediate
     ///   part and delayed parts counts as reduced once its immediate part is; an action made only of delayed parts, once
-    ///   the part with the shortest delay is.
+    ///   the first of them is.
     func execute<E>(
         _ effect: E,
         cancellation: some Hashable,
@@ -930,17 +932,17 @@ private extension _BaseMiddleware {
                 
             }, receiveValue: { [weak self] action in
                 // Dispatch the mapped action if the effect is still active; the value keeps the entry until it is reduced
-                let isActive = self?.cancellationsBox.withLockUnchecked { box in
+                let valueId = self?.cancellationsBox.withLockUnchecked { box in
                     box.retainValue(forKey: anyId, token: token)
-                } == true
-                if let self, isActive {
+                }
+                if let self, let valueId {
                     if case .onDispatchAction = waitBehavior {
                         testGroup.enter()
                     }
                     self.dispatch(
                         action: mapAction(action),
                         filePosition: filePosition,
-                        release: self.makeValueRelease(forKey: anyId, token: token)
+                        release: self.makeValueRelease(valueId, forKey: anyId, token: token)
                     )
                 } else if case .onStart = waitBehavior {
                     testGroup.leave()

@@ -146,7 +146,7 @@ private extension InternalStore {
             )
         }()
 
-        // The release travels with exactly one of the returned units, so it is called once.
+        // The release travels with the unit reduced first, so the id is free once a part of the result is in the state.
         let release = internalAction.release
         internalAction.release = nil
 
@@ -164,19 +164,13 @@ private extension InternalStore {
             return [immediateAction] + delayedActions
         }
 
-        // A result made only of delayed actions releases with the one reduced first: the shortest delay. On a tie the
-        // first in group order wins; `findDelayedActions` walks a stack, so it lists actions in reverse group order.
-        if let release {
-            let firstIndex = delayedActions.indices.min { lhs, rhs in
-                let lhsInterval = delayedActions[lhs].delay?.interval ?? 0
-                let rhsInterval = delayedActions[rhs].delay?.interval ?? 0
-                return lhsInterval != rhsInterval ? lhsInterval < rhsInterval : lhs > rhs
-            }
-            if let firstIndex {
-                delayedActions[firstIndex].release = release
-            } else {
-                release()
-            }
+        // Equal delays end in any order, so every delayed action carries the release and the first one reduced frees
+        // the id; the later calls do nothing. An empty group has no unit to carry it and releases at once.
+        if delayedActions.isEmpty {
+            release?()
+        }
+        for index in delayedActions.indices {
+            delayedActions[index].release = release
         }
 
         return delayedActions
