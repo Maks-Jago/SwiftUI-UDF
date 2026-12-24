@@ -18,7 +18,8 @@ import os
 /// `immediateEffectDoesNotLeaveStaleCancellation`, `runStreamKeepsIdUntilCompletedAndReduced`,
 /// `resultWithImmediatePartReleasesWithIt`, `delayedOnlyResultReleasesWithFirstReducedPart`,
 /// `equalDelaysReleaseIdWithFirstReducedPart`, `equalDelaysOfOneValueKeepIdForNextValue`, `emptyResultReleasesId`,
-/// `animatedPollingEffectRunsOncePerTick`, `combineAnimatedPollingEffectRunsOncePerTick`) pin the behaviour around it.
+/// `animatedPollingEffectRunsOncePerTick`, `combineAnimatedPollingEffectRunsOncePerTick`,
+/// `cancelledEffectThrowingAnotherErrorLeavesTestGroup`) pin the behaviour around it.
 @Suite struct MiddlewareEffectReentryTests {
     // MARK: - Re-entry before the result is reduced
 
@@ -394,6 +395,29 @@ import os
         #expect(await store.state.runs.pollingTicks == 3, "The store must reduce exactly three ticks")
         #expect(probe.effectStarts == 3, "The polling effect must run exactly three times")
     }
+
+    /// Such an effect dispatches nothing, so the middleware must leave the test group without a dispatch.
+    @Test("A cancelled effect that throws another error than CancellationError does not hold the test group")
+    func cancelledEffectThrowingAnotherErrorLeavesTestGroup() async {
+        let probe = EffectProbe()
+        let store = await TestStore(initial: AppState())
+        await store.subscribe(RequestMiddleware.self, environment: probe)
+
+        await store.dispatch(Actions.StartRequest())
+        let success = await waitForCondition { probe.effectStarts == 1 }
+        #expect(success, "The request should start")
+
+        await store.dispatch(Actions.CancelRequest())
+        let waited = await ContinuousClock().measure {
+            await store.wait()
+        }
+        #expect(waited < .seconds(2), "`wait()` must return well before its timeout of 4 seconds")
+
+        await store.dispatch(Actions.StartRequest())
+        await store.wait()
+        #expect(probe.effectStarts == 2, "A start after the cancellation must run the effect")
+        #expect(await store.state.runs.requestResults == 1)
+    }
 }
 
 // MARK: - State
@@ -502,6 +526,7 @@ extension MiddlewareEffectReentryTests {
         var shortDelayed = 0
         var longDelayed = 0
         var equalDelayParts = 0
+        var requestResults = 0
 
         mutating func reduce(_ action: some Action) {
             switch action {
@@ -538,6 +563,9 @@ extension MiddlewareEffectReentryTests {
             case is Actions.EqualDelayPart:
                 equalDelayParts += 1
 
+            case is Actions.RequestDone:
+                requestResults += 1
+
             case let action as Actions.DidCancelEffect where action.cancellation == Cancellation.gated:
                 gatedCancellations += 1
 
@@ -548,7 +576,7 @@ extension MiddlewareEffectReentryTests {
     }
 
     enum Cancellation: Hashable, Sendable {
-        case flowA, flowB, polling, search, gated, stream, delayedResult, equalDelays, emptyResult
+        case flowA, flowB, polling, search, gated, stream, delayedResult, equalDelays, emptyResult, request
     }
 
     enum EffectKind: CaseIterable, Sendable {
@@ -582,6 +610,9 @@ private extension Actions {
     /// The index tells the parts of a round apart: a group drops equal actions.
     struct EqualDelayPart: Action { let round: Int, index: Int }
     struct StartEmptyResult: Action { let kind: MiddlewareEffectReentryTests.EffectKind }
+    struct StartRequest: Action {}
+    struct CancelRequest: Action {}
+    struct RequestDone: Action {}
 }
 
 // MARK: - Middlewares
@@ -929,6 +960,38 @@ private extension MiddlewareEffectReentryTests {
             if case .loading = state.polling {
                 let tick = Effect(action: Actions.PollingTick().with(animation: .default))
                 execute(environment.recordingStart(of: tick), cancellation: Cancellation.polling)
+            }
+        }
+    }
+
+    /// Starts and cancels a request that reports its cancellation as `URLError(.cancelled)`, as `URLSession` does. The
+    /// first request stays in flight until it is cancelled; any later one returns at once.
+    final class RequestMiddleware: Middleware<AppState>, @unchecked Sendable {
+        var environment: EffectProbe!
+
+        static func buildLiveEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+        static func buildTestEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+
+        func reduce(_ action: some Action, for state: AppState) {
+            let id = Cancellation.request
+            switch action {
+            case is Actions.StartRequest:
+                execute(flowId: AnyHashable(id), cancellation: id) { [environment] _ in
+                    if environment!.recordEffectStart() == 1 {
+                        do {
+                            try await Task.sleep(nanoseconds: 10 * NSEC_PER_SEC)
+                        } catch {
+                            throw URLError(.cancelled)
+                        }
+                    }
+                    return Actions.RequestDone()
+                }
+
+            case is Actions.CancelRequest:
+                cancel(by: id)
+
+            default:
+                break
             }
         }
     }

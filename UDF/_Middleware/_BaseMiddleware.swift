@@ -533,9 +533,10 @@ open class _BaseMiddleware<State: AppReducer>: _Middleware, @unchecked Sendable 
                 } else if !Task.isCancelled {
                     self?.dispatch(action: mapError(flowId, error), filePosition: filePosition, release: release)
                 } else {
-                    // Nothing is dispatched, so nothing will release the ID after a reduce.
-                    self?.cancellationsBox.withLockUnchecked { box in
-                        box.removeEntry(forKey: anyCancellationId, token: token)
+                    // Nothing is dispatched, so nothing else releases the ID or leaves the test group.
+                    release()
+                    if let self {
+                        TestGroup.instance(for: self.store).leave()
                     }
                 }
             }
