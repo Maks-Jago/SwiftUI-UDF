@@ -63,15 +63,20 @@ extension InternalAction {
         var result: [InternalAction] = []
         var stack = [self]
 
+        // Excluded actions must not take part in the deduplication,
+        // otherwise a delayed action hides an equal immediate one.
+        func appendIfNeeded(_ action: InternalAction) {
+            guard isIncluded(action), !result.contains(where: { areEqual($0.value, action.value) }) else { return }
+            result.append(action)
+        }
+
         while !stack.isEmpty {
             let current = stack.removeLast()
 
             switch current.value {
             case let bindableAction as any _AnyBindableAction:
                 // Add the bindable action
-                if !result.contains(where: { areEqual($0.value, current.value) }) {
-                    result.append(current)
-                }
+                appendIfNeeded(current)
 
                 guard unwrapBindable else { continue }
 
@@ -86,22 +91,18 @@ extension InternalAction {
                     lineNumber: current.lineNumber
                 )
 
-                if !result.contains(where: { areEqual($0.value, unwrapped.value) }) {
-                    result.append(unwrapped)
-                }
+                appendIfNeeded(unwrapped)
 
             case let actionGroup as ActionGroup:
                 // Add all actions from the group to the stack
                 stack.append(contentsOf: actionGroup._actions)
 
             default:
-                if !result.contains(where: { areEqual($0.value, current.value) }) {
-                    result.append(current)
-                }
+                appendIfNeeded(current)
             }
         }
 
-        return result.filter(isIncluded)
+        return result
     }
 
     func findDelayedActions() -> [InternalAction] {

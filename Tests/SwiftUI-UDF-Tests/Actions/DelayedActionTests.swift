@@ -495,4 +495,51 @@ import UDFSwiftTesting
         #expect(logger.actions.filter { $0.value is Actions.UpdateFormField<DataForm> }.count == 1)
         #expect(logger.actions.filter { $0.value is Actions._BindableAction<Int> }.count == 1)
     }
+
+    @Test func whenBindedDelayedActionEqualsImmediateAction_BothShouldBeReduced() async {
+        let logger = ActionCollectorLogger()
+        let store = EnvironmentStore(initial: BindedAppState(), logger: logger)
+        store.dispatch(Actions._OnContainerDidLoad(containerType: DataContainer.self, id: 1))
+
+        let action = Actions.UpdateFormField(keyPath: \DataForm.count, value: 1)
+        store.dispatch(
+            ActionGroup {
+                action
+                action.binded(to: DataContainer.self, by: 1).with(delay: 0.5)
+            }
+        )
+
+        await sleep(for: 0.2)
+        #expect(store.state.dataForm.count == 1, "Immediate action should not be dropped because of the equal delayed action")
+        #expect(store.state.bindedForm[1]?.count == 0, "Delayed action should not reach the binded reducer before the delay")
+
+        let success = await waitForCondition { store.state.bindedForm[1]?.count == 1 }
+        #expect(success, "Delayed action should be reduced after the delay")
+        #expect(logger.actions.filter { $0.value is Actions.UpdateFormField<DataForm> }.count == 2)
+    }
+
+    @Test func whenBindedGroupHasEqualImmediateAndDelayedActions_BothShouldBeReduced() async {
+        let logger = ActionCollectorLogger()
+        let store = EnvironmentStore(initial: BindedAppState(), logger: logger)
+        store.dispatch(Actions._OnContainerDidLoad(containerType: DataContainer.self, id: 1))
+
+        let action = Actions.UpdateFormField(keyPath: \DataForm.count, value: 1)
+        store.dispatch(
+            ActionGroup {
+                action
+                action.with(delay: 0.5)
+            }
+            .binded(to: DataContainer.self, by: 1)
+        )
+
+        await sleep(for: 0.2)
+        #expect(store.state.dataForm.count == 1, "Immediate action should not be dropped because of the equal delayed action")
+        #expect(store.state.bindedForm[1]?.count == 1, "Immediate action should reach the binded reducer before the delay")
+
+        let success = await waitForCondition {
+            logger.actions.filter { $0.value is Actions._BindableAction<Int> }.count == 2 &&
+                logger.actions.filter { $0.value is Actions.UpdateFormField<DataForm> }.count == 2
+        }
+        #expect(success, "Delayed action should be reduced after the delay")
+    }
 }
