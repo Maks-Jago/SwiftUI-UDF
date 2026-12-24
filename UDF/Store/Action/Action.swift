@@ -88,9 +88,6 @@ public extension Action {
 public extension Action {
     /// Binds the action to a specific `BindableContainer` by its type and identifier.
     ///
-    /// When called on an `ActionGroup`, every action in the group is bound, including actions in nested groups.
-    /// The animation, silent flag and delay already set on each action are preserved.
-    ///
     /// - Parameters:
     ///   - containerType: The type of the `BindableContainer` to bind to.
     ///   - id: The identifier of the item instance.
@@ -107,27 +104,31 @@ public extension Action {
         functionName: String = #function,
         lineNumber: Int = #line
     ) -> some Action {
-        let group = self as? ActionGroup ?? ActionGroup(
-            action: self,
-            fileName: fileName,
-            functionName: functionName,
-            lineNumber: lineNumber
-        )
-
-        return group.recursiveMap { oldAction in
-            InternalAction(
-                Actions._BindableAction(
-                    value: oldAction.value,
-                    containerType: containerType,
-                    id: id
+        if let group = self as? ActionGroup {
+            ActionGroup(internalActions: group._actions.map { oldAction in
+                InternalAction(
+                    oldAction.value.binded(to: containerType, by: id, fileName: fileName, functionName: functionName, lineNumber: lineNumber),
+                    animation: oldAction.animation,
+                    silent: oldAction.silent,
+                    delay: oldAction.delay,
+                    fileName: oldAction.fileName,
+                    functionName: oldAction.functionName,
+                    lineNumber: oldAction.lineNumber
+                )
+            })
+        } else {
+            ActionGroup(internalActions: [
+                InternalAction(
+                    Actions._BindableAction(
+                        value: self,
+                        containerType: containerType,
+                        id: id
+                    ),
+                    fileName: fileName,
+                    functionName: functionName,
+                    lineNumber: lineNumber
                 ),
-                animation: oldAction.animation,
-                silent: oldAction.silent,
-                delay: oldAction.delay,
-                fileName: oldAction.fileName,
-                functionName: oldAction.functionName,
-                lineNumber: oldAction.lineNumber
-            )
+            ])
         }
     }
 

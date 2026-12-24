@@ -92,8 +92,12 @@ extension InternalAction {
                 ))
 
             case let actionGroup as ActionGroup:
-                // Add all actions from the group to the stack
-                stack.append(contentsOf: actionGroup._actions)
+                // Add all actions from the group to the stack, a binded group keeps the delay on its wrapper
+                stack.append(contentsOf: actionGroup._actions.map { action in
+                    var mutableCopy = action
+                    mutableCopy.delay = action.delay ?? current.delay
+                    return mutableCopy
+                })
 
             default:
                 appendIfNeeded(current)
