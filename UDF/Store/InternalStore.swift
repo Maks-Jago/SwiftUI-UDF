@@ -100,6 +100,11 @@ private extension InternalStore {
             mutate(state: reduceResult.newState, animation: nil)
         }
 
+        // An effect result releases its cancellation id here. On a serial middleware queue the release runs after every
+        // block queued by earlier reductions and before the reduce and observe blocks queued below for this reduction.
+        // An animated action in the batch has already notified middlewares mid-batch, before the release.
+        action.release?()
+
         let middlewaresSnapshot = Array(self.middlewares)
         for anyMiddleware in middlewaresSnapshot {
             let middleware = anyMiddleware.middleware
@@ -143,7 +148,7 @@ private extension InternalStore {
         functionName: String,
         lineNumber: Int
     ) -> [InternalAction] {
-        let internalAction: InternalAction = {
+        var internalAction: InternalAction = {
             if let internalAction = action as? InternalAction {
                 return internalAction
             }
@@ -156,16 +161,31 @@ private extension InternalStore {
             )
         }()
 
-        let delayedActions = internalAction.findDelayedActions()
+        // The release travels with the unit reduced first, so the id is free once a part of the result is in the state.
+        let release = internalAction.release
+        internalAction.release = nil
+
+        var delayedActions = internalAction.findDelayedActions()
         let filteredActions = internalAction.unwrapActions(isIncluded: { $0.delay == nil })
 
         if !filteredActions.isEmpty {
-            return [InternalAction(
+            var immediateAction = InternalAction(
                 ActionGroup(internalActions: filteredActions),
                 fileName: fileName,
                 functionName: functionName,
                 lineNumber: lineNumber
-            )] + delayedActions
+            )
+            immediateAction.release = release
+            return [immediateAction] + delayedActions
+        }
+
+        // Equal delays end in any order, so every delayed action carries the release and the first one reduced frees
+        // the id; the later calls do nothing. An empty group has no unit to carry it and releases at once.
+        if delayedActions.isEmpty {
+            release?()
+        }
+        for index in delayedActions.indices {
+            delayedActions[index].release = release
         }
 
         return delayedActions
