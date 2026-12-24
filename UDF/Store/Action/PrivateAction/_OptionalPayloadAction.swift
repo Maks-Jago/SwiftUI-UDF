@@ -22,6 +22,10 @@ protocol _OptionalPayloadAction: Action {
     func unwrapPayload() -> (any Action)?
 }
 
+extension _OptionalPayloadAction {
+    var hasOptionalPayload: Bool { true }
+}
+
 /// Lets a generic constraint recognize an `Optional`.
 ///
 /// `Wrapped` is always `Sendable` here, because the payload of an action is. A conformance can't have
@@ -30,4 +34,8 @@ protocol _OptionalPayload {
     associatedtype Wrapped: Equatable & Sendable
 
     var optionalPayload: Wrapped? { get }
+}
+
+extension Optional: _OptionalPayload where Wrapped: Equatable {
+    var optionalPayload: Wrapped? { self }
 }
