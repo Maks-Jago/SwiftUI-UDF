@@ -93,6 +93,8 @@ public extension Action {
     ///   - id: The identifier of the item instance.
     /// - Returns: A new `Action` wrapped in an `ActionGroup` bound to the specified container.
     ///
+    /// - Note: The actions of an `ActionGroup`, including nested groups, are bound one by one and keep their delay.
+    ///
     /// Example:
     /// ```swift
     /// let action = MyAction().binded(to: MyContainer.self, by: itemId)
