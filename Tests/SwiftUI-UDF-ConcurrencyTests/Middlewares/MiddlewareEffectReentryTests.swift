@@ -16,7 +16,8 @@ import os
 /// `staleCompletionDoesNotReleaseNewerEffect` cover those cases. The guards (`cancelAndRestartInOneReductionStartsNewEffect`,
 /// `pollingEffectRunsOncePerTick`, `combinePollingEffectRunsOncePerTick`, `restartAfterCompletionRunsEffectAgain`,
 /// `immediateEffectDoesNotLeaveStaleCancellation`, `runStreamKeepsIdUntilCompletedAndReduced`,
-/// `resultWithImmediatePartReleasesWithIt`, `delayedOnlyResultReleasesWithShortestDelay`) pin the behaviour around it.
+/// `resultWithImmediatePartReleasesWithIt`, `delayedOnlyResultReleasesWithFirstReducedPart`,
+/// `equalDelaysReleaseIdWithFirstReducedPart`, `equalDelaysOfOneValueKeepIdForNextValue`) pin the behaviour around it.
 @Suite struct MiddlewareEffectReentryTests {
     // MARK: - Re-entry before the result is reduced
 
@@ -244,8 +245,8 @@ import os
         #expect(await store.state.runs.mixedImmediate == 2)
     }
 
-    @Test("A result made only of delayed parts frees the id once its shortest delay is reduced")
-    func delayedOnlyResultReleasesWithShortestDelay() async {
+    @Test("A result made only of delayed parts frees the id once the first of them is reduced")
+    func delayedOnlyResultReleasesWithFirstReducedPart() async {
         let probe = EffectProbe()
         let store = await TestStore(initial: AppState())
         await store.subscribe(DelayedResultMiddleware.self, environment: probe)
@@ -275,6 +276,69 @@ import os
         #expect(await store.state.runs.shortDelayed == 2)
     }
 
+    @Test("Parts with equal delays free the id with whichever is reduced first", arguments: EffectKind.allCases)
+    func equalDelaysReleaseIdWithFirstReducedPart(kind: EffectKind) async {
+        let probe = EffectProbe()
+        let store = await TestStore(initial: AppState())
+        await store.subscribe(EqualDelaysMiddleware.self, environment: probe)
+
+        // Equal delays end in any order, so one round could pass by luck. The middleware starts each next round from
+        // the reduce of the part that comes first; a start while the id is taken is dropped and ends the chain.
+        let rounds = EqualDelaysMiddleware.rounds
+        await store.dispatch(Actions.StartEqualDelays(kind: kind))
+        let success = await waitForCondition(timeout: 10) { await store.state.runs.equalDelayParts == 2 * rounds }
+        await store.wait()
+
+        #expect(success, "Both parts of every round should be reduced")
+        #expect(probe.effectStarts == rounds, "A start from the reduce of the first part must run the effect")
+        let failedRounds = (1...rounds).filter { probe.idTaken(at: .equalDelayPart(round: $0)) != false }
+        #expect(failedRounds.isEmpty, "The id must be free once the first part of a round is reduced")
+    }
+
+    @Test("Equal delayed parts of one value do not free the id while the next value is pending")
+    func equalDelaysOfOneValueKeepIdForNextValue() async throws {
+        let probe = StreamProbe()
+        let store = await TestStore(initial: AppState())
+        let subscribed = OSAllocatedUnfairLock<StreamMiddleware?>(initialState: nil)
+        await store.subscribe(buildMiddlewares: { store in
+            let middleware = StreamMiddleware(store: store, environment: probe)
+            subscribed.withLock { $0 = middleware }
+            return [middleware]
+        })
+        let middleware = try #require(subscribed.withLock { $0 })
+
+        await store.dispatch(Actions.StartStream())
+        var success = await waitForCondition { probe.subscriptions == 1 }
+        #expect(success, "The stream should be subscribed")
+
+        // The parts of the first value are reduced a second before the second value, after the stream has completed.
+        probe.send(
+            ActionGroup {
+                Actions.EqualDelayPart(round: 1, index: 1)
+                Actions.EqualDelayPart(round: 1, index: 2)
+            }
+            .with(delay: 0.1)
+        )
+        probe.send(Actions.StreamValue().with(delay: 1.1))
+        probe.finish()
+        success = await waitForCondition { await store.state.runs.equalDelayParts == 2 }
+        #expect(success, "Both parts of the first value should be reduced")
+
+        // `Ping` is handled on the middleware's queue after the releases of both parts. If this test ran late and the
+        // second value is reduced already, the check says nothing.
+        await store.dispatch(Actions.Ping())
+        success = await waitForCondition { probe.pings == 1 }
+        #expect(success, "The middleware should handle the ping")
+        let isIdTaken = middleware.cancellations[Cancellation.stream] != nil
+        if await store.state.runs.streamValues == 0 {
+            #expect(isIdTaken, "The id must stay taken until the second value is reduced")
+        }
+
+        success = await waitForCondition { await store.state.runs.streamValues == 1 }
+        #expect(success, "The second value should be reduced")
+        success = await waitForCondition { middleware.cancellations.isEmpty }
+        #expect(success, "The id should be released once the second value is reduced")
+    }
 }
 
 // MARK: - State
@@ -382,6 +446,7 @@ extension MiddlewareEffectReentryTests {
         var mixedDelayed = 0
         var shortDelayed = 0
         var longDelayed = 0
+        var equalDelayParts = 0
 
         mutating func reduce(_ action: some Action) {
             switch action {
@@ -415,6 +480,9 @@ extension MiddlewareEffectReentryTests {
             case is Actions.LongDelayedPart:
                 longDelayed += 1
 
+            case is Actions.EqualDelayPart:
+                equalDelayParts += 1
+
             case let action as Actions.DidCancelEffect where action.cancellation == Cancellation.gated:
                 gatedCancellations += 1
 
@@ -425,7 +493,11 @@ extension MiddlewareEffectReentryTests {
     }
 
     enum Cancellation: Hashable, Sendable {
-        case flowA, flowB, polling, search, gated, stream, delayedResult
+        case flowA, flowB, polling, search, gated, stream, delayedResult, equalDelays
+    }
+
+    enum EffectKind: CaseIterable, Sendable {
+        case concurrency, combine
     }
 }
 
@@ -451,6 +523,9 @@ private extension Actions {
     struct CheckDelayedId: Action {}
     struct ShortDelayedPart: Action {}
     struct LongDelayedPart: Action {}
+    struct StartEqualDelays: Action { let kind: MiddlewareEffectReentryTests.EffectKind }
+    /// The index tells the parts of a round apart: a group drops equal actions.
+    struct EqualDelayPart: Action { let round: Int, index: Int }
 }
 
 // MARK: - Middlewares
@@ -678,6 +753,63 @@ private extension MiddlewareEffectReentryTests {
         }
     }
 
+    /// Runs an effect whose result is two parts with equal delays, `rounds` times in a row. From the reduce of the part
+    /// that comes first it reads whether the id is taken and starts the next round.
+    final class EqualDelaysMiddleware: Middleware<AppState>, @unchecked Sendable {
+        static let rounds = 20
+
+        var environment: EffectProbe!
+
+        // Both are used only in `reduce`, on the middleware's queue.
+        private var kind = EffectKind.concurrency
+        private var currentRound = 1
+
+        static func buildLiveEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+        static func buildTestEnvironment(for store: some Store<AppState>) -> EffectProbe { EffectProbe() }
+
+        func reduce(_ action: some Action, for state: AppState) {
+            switch action {
+            case let action as Actions.StartEqualDelays:
+                kind = action.kind
+                startCurrentRound()
+
+            // The other part of the round comes when the next round is already current.
+            case let action as Actions.EqualDelayPart where action.round == currentRound:
+                environment.record(
+                    idTaken: cancellations[Cancellation.equalDelays] != nil,
+                    at: .equalDelayPart(round: currentRound)
+                )
+                currentRound += 1
+                if currentRound <= Self.rounds {
+                    startCurrentRound()
+                }
+
+            default:
+                break
+            }
+        }
+
+        private func startCurrentRound() {
+            let id = Cancellation.equalDelays
+            let result = ActionGroup {
+                Actions.EqualDelayPart(round: currentRound, index: 1)
+                Actions.EqualDelayPart(round: currentRound, index: 2)
+            }
+            .with(delay: 0.05)
+
+            switch kind {
+            case .concurrency:
+                execute(flowId: AnyHashable(id), cancellation: id) { [environment] _ in
+                    environment!.recordEffectStart()
+                    return result
+                }
+
+            case .combine:
+                execute(environment.recordingStart(of: Effect(action: result)), cancellation: id)
+            }
+        }
+    }
+
     final class ImmediateFlowMiddleware: Middleware<AppState>, @unchecked Sendable {
         var environment: Void!
 
@@ -729,13 +861,20 @@ extension MiddlewareEffectReentryTests {
             }
         }
 
+        /// The Combine effect, recording an effect start on each subscription.
+        func recordingStart(of effect: Effect) -> AnyPublisher<any Action, Never> {
+            effect
+                .handleEvents(receiveSubscription: { _ in self.recordEffectStart() })
+                .eraseToAnyPublisher()
+        }
+
         func recordCancel() { records.withLock { $0.cancelCalls += 1 } }
         func recordRunRequest() { records.withLock { $0.runRequests += 1 } }
         func recordPing() { records.withLock { $0.pings += 1 } }
 
         /// Where a middleware read whether the cancellation id was taken.
         enum IdCheck: Hashable, Sendable {
-            case immediatePart, beforeShortPart, shortPart
+            case immediatePart, beforeShortPart, shortPart, equalDelayPart(round: Int)
         }
 
         func record(idTaken: Bool, at check: IdCheck) { records.withLock { $0.idChecks[check] = idTaken } }
