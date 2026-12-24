@@ -105,16 +105,15 @@ public extension Action {
         lineNumber: Int = #line
     ) -> some Action {
         if let group = self as? ActionGroup {
-            ActionGroup(internalActions: group._actions.map { oldAction in
+            group.recursiveMap { oldAction in
                 InternalAction(
-                    oldAction.value.binded(to: containerType, by: id, fileName: fileName, functionName: functionName, lineNumber: lineNumber),
-                    animation: oldAction.animation,
-                    silent: oldAction.silent,
-                    fileName: oldAction.fileName,
-                    functionName: oldAction.functionName,
-                    lineNumber: oldAction.lineNumber
+                    Actions._BindableAction(value: oldAction.value, containerType: containerType, id: id),
+                    delay: oldAction.delay,
+                    fileName: fileName,
+                    functionName: functionName,
+                    lineNumber: lineNumber
                 )
-            })
+            }
         } else {
             ActionGroup(internalActions: [
                 InternalAction(
