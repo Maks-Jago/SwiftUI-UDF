@@ -19,7 +19,7 @@ import UDFSwiftTesting
             Actions.UpdateFormField(keyPath: \PlainForm.subtitle, value: "env subtitle")
         }
 
-        await waitForCondition {
+        await waitForMainActorCondition {
             store.state.plainForm.title == "env title" &&
             store.state.plainForm.subtitle == "env subtitle"
         }
