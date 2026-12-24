@@ -56,7 +56,10 @@ extension InternalAction: CustomDebugStringConvertible {
 
 // MARK: - ActionGroup
 extension InternalAction {
-    func unwrapActions(isIncluded: ((_ action: InternalAction) -> Bool) = { _ in true }) -> [InternalAction] {
+    func unwrapActions(
+        unwrapBindable: Bool = true,
+        isIncluded: ((_ action: InternalAction) -> Bool) = { _ in true }
+    ) -> [InternalAction] {
         var result: [InternalAction] = []
         var stack = [self]
 
@@ -70,11 +73,14 @@ extension InternalAction {
                     result.append(current)
                 }
 
+                guard unwrapBindable else { continue }
+
                 // Create and add the unwrapped action
                 let unwrapped = InternalAction(
                     bindableAction.value,
                     animation: current.animation,
                     silent: current.silent,
+                    delay: current.delay,
                     fileName: current.fileName,
                     functionName: current.functionName,
                     lineNumber: current.lineNumber
@@ -99,6 +105,8 @@ extension InternalAction {
     }
 
     func findDelayedActions() -> [InternalAction] {
-        self.unwrapActions().filter { $0.delay != nil }
+        // Each delayed action is dispatched on its own and unwrapped again when it is reduced,
+        // so a bindable action must stay wrapped here, otherwise its value is reduced twice.
+        self.unwrapActions(unwrapBindable: false, isIncluded: { $0.delay != nil })
     }
 }

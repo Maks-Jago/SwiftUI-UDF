@@ -2,6 +2,7 @@
 import UDFSwiftTesting
 import Testing
 import Foundation
+import SwiftUI
 import os
 
 @Suite(.serialized, .timeLimit(.minutes(1))) struct DelayedActionTests {
@@ -38,7 +39,7 @@ import os
         var dataForm = DataForm()
     }
 
-    struct DataForm: Form {
+    struct DataForm: UDF.Form {
         var title: String = ""
         var count: Int = 0
     }
@@ -407,5 +408,94 @@ import os
         // Ensure execution continues normally
         #expect(true)
     }
+
+    @Test func whenBindedGroupHasDelayedAction_OnlyThatActionIsDelayed() async throws {
+        let store = EnvironmentStore(initial: BindedAppState(), logger: TestStoreLogger())
+        store.dispatch(Actions._OnContainerDidLoad(containerType: DataContainer.self, id: 1))
+
+        let title = "binded title"
+        let count = 1
+        store.dispatch(
+            ActionGroup {
+                Actions.UpdateFormField(keyPath: \DataForm.title, value: title)
+                Actions.UpdateFormField(keyPath: \DataForm.count, value: count).with(delay: 1)
+            }
+            .binded(to: DataContainer.self, by: 1)
+        )
+
+        var success = await waitForCondition { store.state.bindedForm[1]?.title == title && store.state.dataForm.title == title }
+        #expect(success, "Regular action should be reduced without waiting for the delayed action")
+
+        await sleep(for: 0.3)
+        #expect(store.state.bindedForm[1]?.count == 0, "Delayed action should not reach the binded reducer before the delay")
+        #expect(store.state.dataForm.count == 0, "Delayed action should not reach the global reducer before the delay")
+
+        success = await waitForCondition { store.state.bindedForm[1]?.count == count && store.state.dataForm.count == count }
+        #expect(success, "Delayed action should be reduced after the delay")
+    }
+
+    @Test(arguments: BindedDelayOrder.allCases)
+    fileprivate func whenBindedActionHasDelay_ItShouldBeReducedOnceAfterDelay(order: BindedDelayOrder) async throws {
+        let logger = ActionCollectorLogger()
+        let store = EnvironmentStore(initial: BindedAppState(), logger: logger)
+        store.dispatch(Actions._OnContainerDidLoad(containerType: DataContainer.self, id: 1))
+
+        let count = 1
+        order.dispatch(Actions.UpdateFormField(keyPath: \DataForm.count, value: count), delay: 0.5, to: store)
+
+        await sleep(for: 0.2)
+        #expect(store.state.bindedForm[1]?.count == 0, "Delayed action should not reach the binded reducer before the delay")
+        #expect(store.state.dataForm.count == 0, "Delayed action should not reach the global reducer before the delay")
+
+        let success = await waitForCondition { store.state.bindedForm[1]?.count == count && store.state.dataForm.count == count }
+        #expect(success, "Delayed action should be reduced after the delay")
+
+        // Leave time for an unexpected second reduce
+        await sleep(for: 0.3)
+        #expect(logger.actions.filter { $0.value is Actions.UpdateFormField<DataForm> }.count == 1)
+        #expect(logger.actions.filter { $0.value is Actions._BindableAction<Int> }.count == 1)
+    }
 }
 
+// MARK: - Binded Actions
+private extension DelayedActionTests {
+    struct BindedAppState: AppReducer {
+        var dataForm = DataForm()
+
+        @BindableReducer(DataForm.self, bindedTo: DataContainer.self)
+        var bindedForm
+    }
+
+    struct DataContainer: BindableContainer {
+        typealias ContainerComponent = DataComponent
+
+        let id: Int
+
+        func scope(for state: BindedAppState) -> Scope { state.bindedForm[id] }
+        func map(store: EnvironmentStore<BindedAppState>) -> ContainerComponent.Props { .init() }
+    }
+
+    struct DataComponent: Component {
+        struct Props {}
+
+        var props: Props
+        var body: some View { EmptyView() }
+    }
+
+    enum BindedDelayOrder: CaseIterable {
+        case delayThenBinded
+        case bindedThenDelay
+        case delayThenBindedThenSilent
+
+        func dispatch(_ action: some Action, delay: TimeInterval, to store: EnvironmentStore<BindedAppState>) {
+            switch self {
+            case .delayThenBinded:
+                store.dispatch(action.with(delay: delay).binded(to: DataContainer.self, by: 1))
+            case .bindedThenDelay:
+                store.dispatch(action.binded(to: DataContainer.self, by: 1).with(delay: delay))
+            case .delayThenBindedThenSilent:
+                store.dispatch(action.with(delay: delay).binded(to: DataContainer.self, by: 1).silent())
+            }
+        }
+    }
+}
