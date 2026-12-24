@@ -71,6 +71,8 @@ import UDFSwiftTesting
         case delayThenBinded
         case bindedThenDelay
         case delayThenBindedThenSilent
+        case delayThenBindedToInstance
+        case delayInNestedGroupThenBinded
 
         func dispatch(_ action: some Action, delay: TimeInterval, to store: EnvironmentStore<BindedAppState>) {
             switch self {
@@ -80,6 +82,17 @@ import UDFSwiftTesting
                 store.dispatch(action.binded(to: DataContainer.self, by: 1).with(delay: delay))
             case .delayThenBindedThenSilent:
                 store.dispatch(action.with(delay: delay).binded(to: DataContainer.self, by: 1).silent())
+            case .delayThenBindedToInstance:
+                store.dispatch(action.with(delay: delay).binded(to: DataContainer(id: 1)))
+            case .delayInNestedGroupThenBinded:
+                store.dispatch(
+                    ActionGroup {
+                        ActionGroup {
+                            action.with(delay: delay)
+                        }
+                    }
+                    .binded(to: DataContainer.self, by: 1)
+                )
             }
         }
     }
@@ -564,5 +577,51 @@ import UDFSwiftTesting
         // Leave time for an unexpected second reduce
         await sleep(for: 0.3)
         #expect(logger.actions.filter { $0.value is Actions.UpdateFormField<DataForm> }.count == 1)
+    }
+
+    @Test func whenModifiersAreSetBeforeBinded_TheyShouldBePreserved() async {
+        let verboseLogger = ActionCollectorLogger()
+        let defaultLogger = ActionCollectorLogger()
+        defaultLogger.actionFilters = [DefaultActionFilter()]
+        let store = EnvironmentStore(initial: BindedAppState(), loggers: [verboseLogger, defaultLogger])
+        store.dispatch(Actions._OnContainerDidLoad(containerType: DataContainer.self, id: 1))
+
+        let title = "animated title"
+        let count = 1
+        store.dispatch(
+            ActionGroup {
+                Actions.UpdateFormField(keyPath: \DataForm.title, value: title).with(animation: .bouncy)
+
+                ActionGroup {
+                    Actions.UpdateFormField(keyPath: \DataForm.count, value: count).silent()
+                }
+            }
+            .binded(to: DataContainer.self, by: 1)
+        )
+
+        let success = await waitForCondition {
+            store.state.bindedForm[1]?.title == title && store.state.dataForm.title == title &&
+                store.state.bindedForm[1]?.count == count && store.state.dataForm.count == count
+        }
+        #expect(success, "Both actions should reach the binded and the global reducer")
+
+        func loggedActions(for keyPath: PartialKeyPath<DataForm>, in logger: ActionCollectorLogger) -> [InternalAction] {
+            logger.actions.map(\.internalAction).filter { action in
+                let value = (action.value as? Actions._BindableAction<Int>)?.value ?? action.value
+                return (value as? Actions.UpdateFormField<DataForm>)?.keyPath == keyPath
+            }
+        }
+
+        // Each action is reduced twice, as the bindable action and as the unwrapped one
+        let animatedActions = loggedActions(for: \.title, in: verboseLogger)
+        #expect(animatedActions.count == 2)
+        #expect(animatedActions.allSatisfy { $0.animation == .bouncy && !$0.silent })
+
+        let silentActions = loggedActions(for: \.count, in: verboseLogger)
+        #expect(silentActions.count == 2)
+        #expect(silentActions.allSatisfy { $0.silent && $0.animation == nil })
+
+        #expect(loggedActions(for: \.title, in: defaultLogger).count == 1, "Regular action should be logged")
+        #expect(loggedActions(for: \.count, in: defaultLogger).isEmpty, "Silent action should not be logged")
     }
 }
