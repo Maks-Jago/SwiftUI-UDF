@@ -82,6 +82,7 @@ import os
         let action = try #require(result.logged.first)
         #expect(result.logged.count == 1)
         #expect(action.value is Actions.DidLoadItem<Entry>)
+        #expect(action.debugDescription.contains("DidLoadItem<Entry>"))
         #expect(action.internalAction.animation == .default)
         #expect(action.internalAction.silent)
         #expect(result.observed.allSatisfy { $0 is Actions.DidLoadItem<Entry> })
@@ -129,6 +130,30 @@ import os
         #expect(result.state.bindedForm[2]?.lastEntryId == nil)
         #expect(result.state.entriesForm.lastEntryId == Entry(1).id)
         #expect(result.state.allEntries.byId == [Entry(1).id: Entry(1)])
+    }
+
+    @Test func whenActionIsBindedTwice_OptionalPayloadShouldBeDeliveredLikePlainOne() async {
+        func deliverBindedTwice(_ action: some Action) async -> (actions: [InternalAction], state: AppState) {
+            let fixture = Fixture()
+            fixture.store.dispatch(Actions._OnContainerDidLoad(containerType: EntriesContainer.self, id: 1))
+            fixture.store.dispatch(Actions._OnContainerDidLoad(containerType: EntriesContainer.self, id: 2))
+            let result = await fixture.deliver(
+                action
+                    .binded(to: EntriesContainer.self, by: 1)
+                    .binded(to: EntriesContainer.self, by: 2)
+            )
+            return (result.logged.map(\.internalAction).filter { !($0.value is Actions._OnContainerDidLoad<Int>) }, result.state)
+        }
+
+        let optionalResult = await deliverBindedTwice(Actions.DidLoadItem(item: Entry(1) as Entry?))
+        let plainResult = await deliverBindedTwice(Actions.DidLoadItem(item: Entry(1)))
+        #expect(optionalResult.actions == plainResult.actions)
+        #expect(optionalResult.state == plainResult.state)
+        #expect(optionalResult.state.bindedForm[1]?.lastEntryId == Entry(1).id)
+        #expect(optionalResult.state.allEntries.byId == [Entry(1).id: Entry(1)])
+
+        let nilResult = await deliverBindedTwice(Actions.DidLoadItem(item: Entry?.none))
+        #expect(nilResult.actions.isEmpty)
     }
 
     @Test func whenDispatchedToTestStore_HandWrittenReducerShouldReceivePlainNestedAction() async {
