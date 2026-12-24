@@ -80,8 +80,8 @@ extension InternalAction {
 
                 guard unwrapBindable else { continue }
 
-                // Create and add the unwrapped action
-                let unwrapped = InternalAction(
+                // Create the unwrapped action and add it to the stack, it can be bindable as well
+                stack.append(InternalAction(
                     bindableAction.value,
                     animation: current.animation,
                     silent: current.silent,
@@ -89,9 +89,7 @@ extension InternalAction {
                     fileName: current.fileName,
                     functionName: current.functionName,
                     lineNumber: current.lineNumber
-                )
-
-                appendIfNeeded(unwrapped)
+                ))
 
             case let actionGroup as ActionGroup:
                 // Add all actions from the group to the stack

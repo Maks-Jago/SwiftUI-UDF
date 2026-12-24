@@ -542,4 +542,27 @@ import UDFSwiftTesting
         }
         #expect(success, "Delayed action should be reduced after the delay")
     }
+
+    @Test func whenDelayedActionIsBindedTwice_ItShouldReachTheGlobalReducerAfterDelay() async {
+        let logger = ActionCollectorLogger()
+        let store = EnvironmentStore(initial: BindedAppState(), logger: logger)
+        store.dispatch(Actions._OnContainerDidLoad(containerType: DataContainer.self, id: 1))
+
+        store.dispatch(
+            Actions.UpdateFormField(keyPath: \DataForm.count, value: 1)
+                .with(delay: 0.5)
+                .binded(to: DataContainer.self, by: 1)
+                .binded(to: DataContainer.self, by: 2)
+        )
+
+        await sleep(for: 0.2)
+        #expect(store.state.dataForm.count == 0, "Delayed action should not reach the global reducer before the delay")
+
+        let success = await waitForCondition(timeout: 2) { store.state.dataForm.count == 1 && store.state.bindedForm[1]?.count == 1 }
+        #expect(success, "Delayed action should reach both the global and the binded reducer after the delay")
+
+        // Leave time for an unexpected second reduce
+        await sleep(for: 0.3)
+        #expect(logger.actions.filter { $0.value is Actions.UpdateFormField<DataForm> }.count == 1)
+    }
 }
