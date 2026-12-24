@@ -2,6 +2,7 @@
 import UDFSwiftTesting
 import Testing
 import Foundation
+import SwiftUI
 import os
 
 @Suite(.serialized, .timeLimit(.minutes(1))) struct DelayedActionTests {
@@ -38,9 +39,32 @@ import os
         var dataForm = DataForm()
     }
 
-    struct DataForm: Form {
+    struct DataForm: UDF.Form {
         var title: String = ""
         var count: Int = 0
+    }
+
+    struct BindedAppState: AppReducer {
+        var dataForm = DataForm()
+
+        @BindableReducer(DataForm.self, bindedTo: DataContainer.self)
+        var bindedForm
+    }
+
+    struct DataContainer: BindableContainer {
+        typealias ContainerComponent = DataComponent
+
+        let id: Int
+
+        func scope(for state: BindedAppState) -> Scope { state.bindedForm[id] }
+        func map(store: EnvironmentStore<BindedAppState>) -> ContainerComponent.Props { .init() }
+    }
+
+    struct DataComponent: Component {
+        struct Props {}
+
+        var props: Props
+        var body: some View { EmptyView() }
     }
 
     @Test func whenActionHasDelay_DataShouldBeUpdatedAfterDelay() async throws {
@@ -406,6 +430,89 @@ import os
         
         // Ensure execution continues normally
         #expect(true)
+    }
+
+    @Test func whenBindedGroupHasDelayedAction_OnlyThatActionIsDelayed() async {
+        let store = EnvironmentStore(initial: BindedAppState(), logger: TestStoreLogger())
+        store.dispatch(Actions._OnContainerDidLoad(containerType: DataContainer.self, id: 1))
+
+        let title = "binded title"
+        let count = 1
+        store.dispatch(
+            ActionGroup {
+                Actions.UpdateFormField(keyPath: \DataForm.title, value: title)
+                Actions.UpdateFormField(keyPath: \DataForm.count, value: count).with(delay: 0.5)
+            }
+            .binded(to: DataContainer.self, by: 1)
+        )
+
+        await sleep(for: 0.2)
+        #expect(store.state.bindedForm[1]?.title == title && store.state.dataForm.title == title)
+        #expect(store.state.bindedForm[1]?.count == 0, "Delayed action should not reach the binded reducer before the delay")
+        #expect(store.state.dataForm.count == 0, "Delayed action should not reach the global reducer before the delay")
+
+        let success = await waitForCondition { store.state.bindedForm[1]?.count == count && store.state.dataForm.count == count }
+        #expect(success, "Delayed action should be reduced after the delay")
+    }
+
+    @Test func whenBindedActionHasDelay_ItShouldBeReducedOnceAfterDelay() async {
+        let logger = ActionCollectorLogger()
+        let store = EnvironmentStore(initial: BindedAppState(), logger: logger)
+
+        store.dispatch(
+            Actions.UpdateFormField(keyPath: \DataForm.count, value: 1)
+                .binded(to: DataContainer.self, by: 1)
+                .with(delay: 0.5)
+        )
+
+        await sleep(for: 0.2)
+        #expect(logger.actions.isEmpty, "Delayed action should not be reduced before the delay")
+
+        // Leave time for an unexpected second reduce
+        await sleep(for: 0.8)
+        #expect(logger.actions.filter { $0.value is Actions.UpdateFormField<DataForm> }.count == 1)
+        #expect(logger.actions.filter { $0.value is Actions._BindableAction<Int> }.count == 1)
+    }
+
+    @Test func whenBindedGroupHasEqualImmediateAndDelayedActions_BothShouldBeReduced() async {
+        let logger = ActionCollectorLogger()
+        let store = EnvironmentStore(initial: BindedAppState(), logger: logger)
+        store.dispatch(Actions._OnContainerDidLoad(containerType: DataContainer.self, id: 1))
+
+        let action = Actions.UpdateFormField(keyPath: \DataForm.count, value: 1)
+        store.dispatch(
+            ActionGroup {
+                action
+                action.with(delay: 0.5)
+            }
+            .binded(to: DataContainer.self, by: 1)
+        )
+
+        await sleep(for: 0.2)
+        #expect(store.state.dataForm.count == 1, "Immediate action should not be dropped because of the equal delayed action")
+        #expect(store.state.bindedForm[1]?.count == 1, "Immediate action should reach the binded reducer before the delay")
+
+        let success = await waitForCondition {
+            logger.actions.filter { $0.value is Actions.UpdateFormField<DataForm> }.count == 2
+        }
+        #expect(success, "Delayed action should be reduced after the delay")
+    }
+
+    @Test func whenDelayedActionIsBindedTwice_ItShouldReachTheGlobalReducerAfterDelay() async {
+        let store = EnvironmentStore(initial: BindedAppState(), logger: TestStoreLogger())
+
+        store.dispatch(
+            Actions.UpdateFormField(keyPath: \DataForm.count, value: 1)
+                .with(delay: 0.5)
+                .binded(to: DataContainer.self, by: 1)
+                .binded(to: DataContainer.self, by: 2)
+        )
+
+        await sleep(for: 0.2)
+        #expect(store.state.dataForm.count == 0, "Delayed action should not reach the global reducer before the delay")
+
+        let success = await waitForCondition { store.state.dataForm.count == 1 }
+        #expect(success, "Delayed action should reach the global reducer after the delay")
     }
 }
 
