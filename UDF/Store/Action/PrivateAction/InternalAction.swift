@@ -56,6 +56,12 @@ extension InternalAction: CustomDebugStringConvertible {
 
 // MARK: - ActionGroup
 extension InternalAction {
+    /// Flattens action groups into the list of actions to process, without duplicates.
+    ///
+    /// - Parameters:
+    ///   - unwrapBindable: Whether the inner action of a bindable action is added to the list too.
+    ///   - isIncluded: Tells which actions to keep.
+    /// - Returns: The flattened actions.
     func unwrapActions(unwrapBindable: Bool = true, isIncluded: ((_ action: InternalAction) -> Bool) = { _ in true }) -> [InternalAction] {
         var result: [InternalAction] = []
         var stack = [self]
