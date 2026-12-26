@@ -239,7 +239,7 @@ extension RuntimeReducing {
             wrapper.instance ?? makeMiddleware(wrapper)
         }
 
-        executeSynchronously {
+        executeSynchronously(on: store.storeQueue) {
             await store.subscribe(middlewares)
         }
     }

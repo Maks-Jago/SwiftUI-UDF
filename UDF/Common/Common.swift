@@ -25,13 +25,18 @@ public func useStore<State: AppReducer>(_ stateType: State.Type, _ useBlock: @es
 /// This function allows you to run asynchronous code in a synchronous context,
 /// such as when you need to bridge between asynchronous and synchronous APIs.
 ///
+/// The wait has a limit, so a block that needs the waiting thread cannot hang the app. The block therefore runs on the
+/// queue that also reduces the actions: an action dispatched after this call is reduced after the block, also when the
+/// block takes longer than the wait.
+///
 /// - Parameters:
+///   - queue: The queue of the store that the block works with.
 ///   - block: An async block to execute.
-func executeSynchronously(_ block: @escaping @Sendable () async -> Void) {
+func executeSynchronously(on queue: StoreQueue, _ block: @escaping @Sendable () async -> Void) {
     let semaphore = DispatchSemaphore(value: 0)
-    Task.detached(priority: .userInitiated) {
+    queue.addOperation(StoreOperation(priority: .userInteractive, deiinitBlock: nil) {
         await block()
         semaphore.signal()
-    }
+    })
     _ = semaphore.wait(timeout: .now() + 0.2)
 }
